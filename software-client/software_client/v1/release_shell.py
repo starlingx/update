@@ -7,6 +7,12 @@
 from software_client.common import utils
 
 
+# --k8s-releases is an optional argument
+@utils.arg('--k8s-releases',
+           action='store_true',
+           default=False,
+           required=False,
+           help='show the k8s releases supported by each release')
 # --release is an optional argument
 @utils.arg('--release',
            required=False,
@@ -27,6 +33,10 @@ def do_list(cc, args):
         header_data_list = {"Release": "release_id", "RR": "reboot_required", "State": "state"}
         sorted_data = sorted(data, key=lambda x: x["release_id"].translate(
             dict.fromkeys(map(ord, "-_."), "-")))
+        if args.k8s_releases:
+            header_data_list["K8S-Releases"] = "k8s_releases_str"
+            for release in sorted_data:
+                release["k8s_releases_str"] = ", ".join(release.get("k8s_releases") or [])
         utils.display_result_list(header_data_list, sorted_data)
     else:
         utils.display_info(resp)

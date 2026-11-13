@@ -37,6 +37,9 @@ class ReleaseManager(base.Manager):
         if args.release:
             additions.append("release=%s" % args.release)
 
+        if args.k8s_releases:
+            additions.append("k8s_releases")
+
         if len(additions) > 0:
             path = path + "?" + "&".join(additions)
 

@@ -673,6 +673,44 @@ def checkout_latest_ostree_commit(patch_sw_version):
         os.close(fd)
 
 
+def get_commit_k8s_versions(repo_path, commit_id):
+    """
+    List the kubernetes versions shipped in an ostree commit.
+
+    Each supported k8s version is a sub-directory of
+    constants.K8S_VERSIONS_OSTREE_PATH. Entries that are not 'n.n.n'
+    are ignored.
+
+    :param repo_path: The path of the ostree repo.
+    :param commit_id: The commit (or ref) to inspect.
+    :returns: List of version strings e.g. ['1.31.7', '1.32.5'].
+            Empty if the path is not in the commit.
+    :raises OSTreeCommandFail: if ostree fails for a reason other than a
+            missing path.
+    """
+    cmd = ["ostree", "ls", "--repo=%s" % repo_path, commit_id,
+           constants.K8S_VERSIONS_OSTREE_PATH]
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        if "No such file or directory" in (e.stderr or ""):
+            LOG.warning("%s not found in commit %s", constants.K8S_VERSIONS_OSTREE_PATH, commit_id)
+            return []
+        msg = "Failed to list %s in commit %s." % (constants.K8S_VERSIONS_OSTREE_PATH, commit_id)
+        LOG.info("OSTree ls error: return code: %s, Output: %s", e.returncode, e.stderr)
+        raise OSTreeCommandFail(msg)
+
+    versions = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        name = os.path.basename(fields[4].rstrip("/"))
+        if re.fullmatch(r"\d+\.\d+\.\d+", name):
+            versions.append(name)
+    return sorted(set(versions), key=lambda v: tuple(int(x) for x in v.split(".")))
+
+
 def checkout_commit_to_dir(ostree_repo, commit_id, dest_folder, sub_path=None):
     """
     Checkout the commit to a given directory.

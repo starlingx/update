@@ -304,6 +304,17 @@ class SWRelease(object):
         return self._get_by_key('preinstalled_patches') or []
 
     @property
+    def k8s_releases(self):
+        return self._get_by_key('k8s_releases') or []
+
+    @property
+    def has_k8s_releases(self):
+        """True if the k8s releases were already recorded in the metadata
+        (even if the list is empty).
+        """
+        return self._get_by_key('k8s_releases') is not None
+
+    @property
     def requires_release_ids(self):
         return self._get_by_key('requires') or []
 
@@ -565,6 +576,7 @@ class SWRelease(object):
                 "prepatched_iso": self.prepatched_iso,
                 "preinstalled_patches": self.preinstalled_patches[:],
                 "requires": self.requires_release_ids[:],
+                "k8s_releases": self.k8s_releases[:],
                 "activation_scripts": self.activation_scripts[:],
                 "deployable": self.deployable,
                 "metapackages": {},

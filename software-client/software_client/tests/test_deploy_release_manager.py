@@ -212,18 +212,18 @@ class TestReleaseManagerList(unittest.TestCase):
         self.mgr._list = MagicMock(return_value=[])
 
     def test_no_filters(self):
-        args = Args(state=None, release=None)
+        args = Args(state=None, release=None, k8s_releases=False)
         self.mgr.list(args)
         self.mgr._list.assert_called_with("/v1/release", "")
 
     def test_with_state(self):
-        args = Args(state="deployed", release=None)
+        args = Args(state="deployed", release=None, k8s_releases=False)
         self.mgr.list(args)
         path = self.mgr._list.call_args[0][0]
         self.assertIn("show=deployed", path)
 
     def test_with_release(self):
-        args = Args(state=None, release="24.09")
+        args = Args(state=None, release="24.09", k8s_releases=False)
         self.mgr.list(args)
         path = self.mgr._list.call_args[0][0]
         self.assertIn("release=24.09", path)
