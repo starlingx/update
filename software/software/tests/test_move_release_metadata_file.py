@@ -6,6 +6,7 @@
 
 """Tests for the move-release-metadata-file delete-action upgrade script."""
 
+import atexit
 import importlib.util
 import os
 import sys
@@ -25,8 +26,23 @@ _plugin_runner_link = os.path.join(UPGRADE_SCRIPTS_DIR, "plugin_runner.py")
 _plugin_runner_src = os.path.normpath(os.path.join(
     os.path.dirname(__file__), "..", "utilities", "plugin_runner.py"
 ))
+_created_plugin_runner_link = False
 if not os.path.exists(_plugin_runner_link):
     os.symlink(_plugin_runner_src, _plugin_runner_link)
+    _created_plugin_runner_link = True
+
+
+def _remove_plugin_runner_link():
+    # Remove only the link created here; another test process may have
+    # removed it already
+    if _created_plugin_runner_link:
+        try:
+            os.unlink(_plugin_runner_link)
+        except FileNotFoundError:
+            pass
+
+
+atexit.register(_remove_plugin_runner_link)
 
 if UPGRADE_SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, UPGRADE_SCRIPTS_DIR)
