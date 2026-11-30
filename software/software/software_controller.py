@@ -82,6 +82,7 @@ from software.release_verify import verify_files
 from software.software_functions import atomic_write_xml
 from software.software_functions import audit_log_info
 from software.software_functions import backfill_k8s_releases
+from software.software_functions import backfill_upgrade_required_patch
 from software.software_functions import BasePackageData
 from software.software_functions import collect_current_load_for_hosts
 from software.software_functions import ComponentPatchFile
@@ -105,6 +106,8 @@ from software.software_functions import repo_dir
 from software.software_functions import repo_root_dir
 from software.software_functions import root_scripts_dir
 from software.software_functions import run_remove_temporary_data_script
+from software.software_functions import set_upgrade_required_patch
+from software.software_functions import set_upgrade_required_patch_for_sw_release
 from software.software_functions import set_k8s_releases
 from software.software_functions import set_k8s_releases_for_sw_release
 from software.software_functions import SW_VERSION
@@ -1624,6 +1627,10 @@ class PatchController(PatchService):
             reload_release_data()
             LOG.info("Updated release metadata for %s", to_release)
 
+            # Major releases do not go through create_sw_releases_it so
+            # persist their upgrade required patch here
+            set_upgrade_required_patch_for_sw_release(self.release_collection, to_release)
+
             # create_sw_releases_it so persist their k8s releases
             set_k8s_releases_for_sw_release(self.release_collection, to_release)
 
@@ -1915,6 +1922,7 @@ class PatchController(PatchService):
 
                 # Persist the original commit in product release metadata
                 self._set_original_commit(release_id, commit_id)
+                set_upgrade_required_patch(self.release_collection, release_id, sw_ver, commit_id)
                 set_k8s_releases(self.release_collection, release_id, sw_ver, commit_id)
 
                 self.software_sync()
@@ -2923,7 +2931,15 @@ class PatchController(PatchService):
 
         return results
 
+    def _backfill_upgrade_required_patch(self):
+        # No software_sync() here, this runs on the GET path.
+        # The peer controller fills in its own copy on its first 'software show'
+        if backfill_upgrade_required_patch(self.release_collection):
+            reload_release_data()
+
     def software_release_query_specific_cached(self, release_ids):
+        # 'software show' displays the upgrade required patch
+        self._backfill_upgrade_required_patch()
         results = []
 
         for release_id in release_ids:
@@ -5921,6 +5937,7 @@ class PatchController(PatchService):
             self.remove_tags_from_metadata(mp, constants.CONTENTS_TAG)
             self.update_ostree_commit_id(md_file, base_commit_id, commit_id)
         self._set_original_commit(product_rel_id, commit_id)
+        set_upgrade_required_patch(self.release_collection, product_rel_id, sim.sw_ver, commit_id)
         set_k8s_releases(self.release_collection, product_rel_id, sim.sw_ver, commit_id)
 
         self.software_sync()

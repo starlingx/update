@@ -24,6 +24,7 @@ from software.software_functions import get_to_release_from_metadata_file
 from software.software_functions import handle_exception
 from software.software_functions import is_deploy_state_in_sync
 from software.software_functions import parse_release_metadata
+from software.software_functions import parse_upgrade_entries
 from software.software_functions import PatchFile
 from software.software_functions import read_attributes_from_metadata_file
 from software.software_functions import ReleaseData
@@ -186,6 +187,37 @@ class TestReadAttributesFromMetadataFile(unittest.TestCase):
                 read_attributes_from_metadata_file(tmpdir)
         finally:
             shutil.rmtree(tmpdir)
+
+
+class TestParseUpgradeEntries(unittest.TestCase):
+
+    @staticmethod
+    def _parse(xml):
+        return parse_upgrade_entries(ElementTree.fromstring(xml))
+
+    def test_entry_with_required_patch(self):
+        element = ("<supported_upgrades><upgrade><version>26.03</version>"
+                   "<required_patch>STX12_PATCH_001</required_patch>"
+                   "</upgrade></supported_upgrades>")
+        self.assertEqual(self._parse(element), {"26.03": "STX12_PATCH_001"})
+
+    def test_entry_without_required_patch_is_kept(self):
+        element = ("<supported_upgrades>"
+                   "<upgrade><version>26.03</version></upgrade>"
+                   "<upgrade><version>26.10</version></upgrade>"
+                   "</supported_upgrades>")
+        self.assertEqual(self._parse(element), {"26.03": "", "26.10": ""})
+
+    def test_entry_with_empty_required_patch_is_kept(self):
+        element = ("<supported_upgrades><upgrade><version>26.03</version>"
+                   "<required_patch/></upgrade></supported_upgrades>")
+        self.assertEqual(self._parse(element), {"26.03": ""})
+
+    def test_entry_without_version_is_skipped(self):
+        element = ("<supported_upgrades><upgrade>"
+                   "<required_patch>STX12_PATCH_001</required_patch>"
+                   "</upgrade></supported_upgrades>")
+        self.assertEqual(self._parse(element), {})
 
 
 class TestGetMetadataFilesExtended(unittest.TestCase):

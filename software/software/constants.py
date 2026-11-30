@@ -286,6 +286,9 @@ OSTREE_TAG = "ostree"
 PREPATCHED_ISO_TAG = "prepatched_iso"
 REQUIRES_TAG = "requires"
 ORIGINAL_COMMIT_TAG = "original_commit"
+UPGRADE_REQUIRED_PATCH_TAG = "upgrade_required_patch"
+# Upgrade metadata (supported_upgrades) inside an ostree commit
+UPGRADE_METADATA_OSTREE_PATH = "/usr/rootdirs/opt/upgrades/metadata.xml"
 # Directory inside an ostree commit holding one sub-dir per supported k8s version
 K8S_VERSIONS_OSTREE_PATH = "/usr/local/kubernetes"
 K8S_RELEASES_TAG = "k8s_releases"
