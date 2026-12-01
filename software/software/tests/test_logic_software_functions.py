@@ -11,6 +11,7 @@ Tests actual parsing results, error paths, and data transformation.
 
 import os
 import shutil
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -23,6 +24,7 @@ from software.software_functions import add_text_tag_to_xml
 from software.software_functions import copy_xml_file
 from software.software_functions import ReleaseData
 from software.software_functions import PatchFile
+from software.software_functions import ComponentPatchFile
 
 
 PRODUCT_XML = """<product>
@@ -449,3 +451,50 @@ class TestModifyMetadataText(unittest.TestCase):
         with self.assertRaises(ReleaseValidationFailure) as ctx:
             ReleaseData.modify_metadata_text(filepath, "nonexistent", "value")
         self.assertIn("failed to find tag", str(ctx.exception.error))
+
+
+class TestHasOstreeRepo(unittest.TestCase):
+    """Tests for ComponentPatchFile.has_ostree_repo."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+
+    def _make_tar(self, members):
+        src = os.path.join(self.tmpdir, "src")
+        os.makedirs(src, exist_ok=True)
+        path = os.path.join(self.tmpdir, "extra.tar")
+        with tarfile.open(path, "w") as tar:
+            for name in members:
+                full = os.path.join(src, name.replace("/", "_"))
+                with open(full, "w") as f:
+                    f.write("x")
+                tar.add(full, arcname=name)
+        return path
+
+    def test_ostree_repo_present(self):
+        path = self._make_tar(["extra/ostree_repo/config"])
+        self.assertTrue(ComponentPatchFile.has_ostree_repo(path))
+
+    def test_ostree_repo_with_dot_prefix(self):
+        path = self._make_tar(["./extra/ostree_repo/config"])
+        self.assertTrue(ComponentPatchFile.has_ostree_repo(path))
+
+    def test_ostree_repo_absent(self):
+        path = self._make_tar(["extra/other/file", "extra/ostree_repo_x/file"])
+        self.assertFalse(ComponentPatchFile.has_ostree_repo(path))
+
+    def test_nested_ostree_repo_not_top_level(self):
+        path = self._make_tar(["sub/extra/ostree_repo/config"])
+        self.assertFalse(ComponentPatchFile.has_ostree_repo(path))
+
+    def test_ostree_repo_without_extra_dir(self):
+        path = self._make_tar(["ostree_repo/config"])
+        self.assertFalse(ComponentPatchFile.has_ostree_repo(path))
+
+    def test_invalid_tar_raises(self):
+        path = os.path.join(self.tmpdir, "bad.tar")
+        with open(path, "w") as f:
+            f.write("not a tar")
+        with self.assertRaises(RuntimeError):
+            ComponentPatchFile.has_ostree_repo(path)

@@ -1553,7 +1553,8 @@ class ComponentPatchFile:
                 product_metadata_override = {}
                 metapkg_metadata_override = {}
                 extra_tar = Path(patch_dir) / self.EXTRA_TAR
-                kernel_patch = extra_tar.exists()
+                # Only an extra.tar carrying extra/ostree_repo makes a kernel patch
+                kernel_patch = extra_tar.exists() and self.has_ostree_repo(extra_tar)
                 if kernel_patch:
                     product_metadata_override = {"kernel_patch": "Y"}
                     metapkg_metadata_override = {"deployable": "N"}
@@ -1636,8 +1637,8 @@ class ComponentPatchFile:
                         apt_utils.package_list_upload(package_repo_dir, release_version,
                                                       package_list)
 
-                    # Extract extra.tar if present (kernel patches with pre-built ostree)
-                    if kernel_patch:
+                    # Always extract extra.tar if present
+                    if extra_tar.exists():
                         release_dir = Path(constants.COMPONENT_SOFTWARE_STORAGE_DIR) / release_version
                         with extract_tar(extra_tar, dst_dir=release_dir, prefix="extra-") as _:
                             LOG.info(f"Extracted extra.tar to {release_dir}")
@@ -1651,6 +1652,20 @@ class ComponentPatchFile:
                 ComponentPatchFile.delete_patch_product_release(product_id)
 
         return product_id, release_data, error_msg
+
+    @staticmethod
+    def has_ostree_repo(tar_path):
+        """Check if a tar file contains extra/ostree_repo at its top level"""
+        try:
+            with tarfile.open(tar_path) as tar:
+                # Iterate lazily to stop at the first match
+                for member in tar:
+                    parts = [p for p in Path(member.name).parts if p != "."]
+                    if parts[:2] == ["extra", "ostree_repo"]:
+                        return True
+        except (tarfile.TarError, OSError) as e:
+            raise RuntimeError(f"Failed to read {tar_path}: {e}") from e
+        return False
 
     @staticmethod
     def setup_metapackage_dirs_and_permissions(path, mode):

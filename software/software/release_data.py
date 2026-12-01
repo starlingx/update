@@ -273,24 +273,16 @@ class SWRelease(object):
         return rr
 
     def _metapackage_based_rr(self):
-        reboot_required = True
-        for mp in self.metapackages:
-            mp_data = self.metapackages[mp]
-            # If metapackage is missing metadata it cannot
-            # be taken into account to calculate the attribute
-            if "reboot_required" not in mp_data:
-                continue
-            if mp_data["reboot_required"] == "Y":
-                # If at least one metapackages is Reboot Required,
-                # the release is Reboot Required.
-                reboot_required = True
-                break
-            if mp_data["deployable"] == "Y":
-                # If the product release was uploaded as an ISO,
-                # i.e. the metapackages are all deployable=False,
-                # the release is Reboot Required.
-                reboot_required = False
-        return reboot_required
+        rr_values = [
+            mp_data["reboot_required"]
+            for mp_data in self.metapackages.values()
+            if "reboot_required" in mp_data
+        ]
+        # No metapackage data to decide on, default to reboot required
+        if not rr_values:
+            return True
+        # Reboot required if any metapackage requires it
+        return "Y" in rr_values
 
     def _legacy_based_rr(self):
         return self._get_by_key('reboot_required') == "Y"
