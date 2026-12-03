@@ -408,6 +408,46 @@ def migrate_dnsmasq_config(to_release):
         open(conf_file, 'a').close()
 
 
+def update_sysinv_conf_default(to_release):
+    """Update the migrated sysinv.conf.default for the target release.
+
+    sysinv.conf.default is copied from the from-release unchanged, but it is
+    the config that sysinv-agent on newly added hosts copies to
+    /etc/sysinv/sysinv.conf. oslo.context in the target release no longer
+    provides the 'tenant' logging field, so a %(tenant)s left in
+    logging_context_format_string makes every context log call raise and
+    stops the agent's periodic tasks. Replace it with %(project)s, which
+    matches what puppet writes in the target release.
+    """
+    conf_file = os.path.join(constants.PLATFORM_PATH, "sysinv", to_release,
+                             "sysinv.conf.default")
+    if not os.path.exists(conf_file):
+        LOG.info("%s not found, nothing to update" % conf_file)
+        return
+
+    try:
+        with open(conf_file, 'r') as f:
+            lines = f.readlines()
+
+        updated = False
+        for idx, line in enumerate(lines):
+            if (line.startswith("logging_context_format_string=") and
+                    "%(tenant)s" in line):
+                lines[idx] = line.replace("%(tenant)s", "%(project)s")
+                updated = True
+
+        if updated:
+            # Write in place to keep the file owner and mode (0400)
+            with open(conf_file, 'w') as f:
+                f.writelines(lines)
+            LOG.info("Updated logging_context_format_string in %s"
+                     % conf_file)
+    except (IOError, OSError):
+        # Not fatal for the upgrade: sysinv-agent also normalizes the
+        # format string when it copies this file.
+        LOG.exception("Failed to update %s" % conf_file)
+
+
 def migrate_sysinv_data(from_release, to_release, port):
     """Migrates sysinv data. """
 
@@ -427,6 +467,8 @@ def migrate_sysinv_data(from_release, to_release, port):
         LOG.exception("Failed to copy sysinv platform dir to new version")
         raise
 
+    update_sysinv_conf_default(to_release)
+
     # Get the hiera data for the from release
     hiera_path = os.path.join(constants.PLATFORM_PATH, "puppet", from_release,
                               "hieradata")
@@ -439,12 +481,14 @@ def migrate_sysinv_data(from_release, to_release, port):
 
     # We need a bare bones /etc/sysinv/sysinv.conf file in order to do the
     # sysinv database migration and then generate the upgrades manifests.
+    # It is read by the target release, so use %(project)s: oslo.context
+    # in the target release no longer provides %(tenant)s.
     with open("/etc/sysinv/sysinv.conf", "w") as f:
         f.write("[DEFAULT]\n")
         f.write("logging_context_format_string=sysinv %(asctime)s.%"
                 "(msecs)03d %(process)d %(levelname)s %"
                 "(name)s [%(request_id)s %(user)s %"
-                "(tenant)s] %(instance)s%(message)s\n")
+                "(project)s] %(instance)s%(message)s\n")
         f.write("verbose=True\n")
         f.write("syslog_log_facility=local6\n")
         f.write("use_syslog=True\n")

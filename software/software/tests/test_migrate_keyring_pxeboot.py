@@ -6,7 +6,10 @@
 """Extended tests for software.utilities.migrate module."""
 
 import json
+import os
+import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -37,6 +40,7 @@ from software.utilities.migrate import migrate_pxeboot_config
 from software.utilities.migrate import migrate_sysinv_data
 from software.utilities.migrate import migrate_sysinv_database
 from software.utilities.migrate import migrate_vim_database
+from software.utilities.migrate import update_sysinv_conf_default
 
 # migrate.py calls get_postgres_bin() -> pg_config at module level.
 # Mock subprocess.check_output before importing.
@@ -143,6 +147,101 @@ class TestMigrateSysinvData(unittest.TestCase):
     def test_rsync_failure_raises(self, _mock_call):
         with self.assertRaises(subprocess.CalledProcessError):
             migrate_sysinv_data("24.03", "24.09", "6666")
+
+    @mock.patch('software.utilities.migrate.update_sysinv_conf_default',
+                side_effect=RuntimeError("stop after update"))
+    @mock.patch('software.utilities.migrate.subprocess.check_call')
+    def test_updates_conf_default_after_rsync(self, mock_call, mock_update):
+        with self.assertRaises(RuntimeError):
+            migrate_sysinv_data("24.03", "24.09", "6666")
+        mock_call.assert_called_once()
+        mock_update.assert_called_once_with("24.09")
+
+    @mock.patch('software.utilities.migrate.utils.get_password_from_keyring',
+                return_value="dbpass")
+    @mock.patch('software.utilities.migrate.yaml.load',
+                return_value={"sysinv::db::postgresql::user": "admin-sysinv"})
+    @mock.patch('software.utilities.migrate.update_sysinv_conf_default')
+    @mock.patch('software.utilities.migrate.subprocess.check_call')
+    def test_bare_sysinv_conf_log_format(self, _mock_call, _mock_update,
+                                         _mock_yaml, _mock_pw):
+        m_open = mock.mock_open()
+        with mock.patch('builtins.open', m_open):
+            migrate_sysinv_data("24.03", "24.09", "6666")
+
+        m_open.assert_any_call("/etc/sysinv/sysinv.conf", "w")
+        written = "".join(c.args[0] for c in m_open().write.call_args_list)
+        fmt_lines = [line for line in written.splitlines()
+                     if line.startswith("logging_context_format_string=")]
+        self.assertEqual(len(fmt_lines), 1)
+        fmt = fmt_lines[0].split("=", 1)[1]
+        self.assertIn("%(project)s", fmt)
+        self.assertNotIn("%(tenant)s", fmt)
+        # The format must render with the fields the target oslo.context
+        # provides, which no longer include 'tenant'.
+        fields = {"asctime": "t", "msecs": 1, "process": 1,
+                  "levelname": "INFO", "name": "n", "request_id": "r",
+                  "user": "u", "project": "p", "instance": "",
+                  "message": "m"}
+        self.assertIn("[r u p]", fmt % fields)
+        self.assertIn("connection=postgresql://admin-sysinv:dbpass@"
+                      "127.0.0.1:6666/sysinv", written)
+
+
+class TestUpdateSysinvConfDefault(unittest.TestCase):
+
+    OLD_FMT = ("logging_context_format_string=sysinv %(asctime)s "
+               "[%(request_id)s %(user)s %(tenant)s] %(message)s\n")
+    NEW_FMT = ("logging_context_format_string=sysinv %(asctime)s "
+               "[%(request_id)s %(user)s %(project)s] %(message)s\n")
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir)
+        patcher = mock.patch(
+            'software.utilities.migrate.constants.PLATFORM_PATH', self.tmpdir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.conf_dir = os.path.join(self.tmpdir, "sysinv", "24.09")
+        os.makedirs(self.conf_dir)
+        self.conf_file = os.path.join(self.conf_dir, "sysinv.conf.default")
+
+    def _write(self, content):
+        with open(self.conf_file, 'w') as f:
+            f.write(content)
+
+    def _read(self):
+        with open(self.conf_file) as f:
+            return f.read()
+
+    def test_replaces_tenant_with_project(self):
+        self._write("[DEFAULT]\n" + self.OLD_FMT + "debug=False\n")
+        update_sysinv_conf_default("24.09")
+        self.assertEqual("[DEFAULT]\n" + self.NEW_FMT + "debug=False\n",
+                         self._read())
+
+    def test_only_logging_context_format_string_changed(self):
+        other = "some_other_option=%(tenant)s\n"
+        self._write("[DEFAULT]\n" + other + self.OLD_FMT)
+        update_sysinv_conf_default("24.09")
+        self.assertEqual("[DEFAULT]\n" + other + self.NEW_FMT, self._read())
+
+    def test_already_updated_file_untouched(self):
+        self._write("[DEFAULT]\n" + self.NEW_FMT)
+        mtime = os.stat(self.conf_file).st_mtime_ns
+        update_sysinv_conf_default("24.09")
+        self.assertEqual("[DEFAULT]\n" + self.NEW_FMT, self._read())
+        self.assertEqual(mtime, os.stat(self.conf_file).st_mtime_ns)
+
+    def test_missing_file_is_ignored(self):
+        update_sysinv_conf_default("24.09")
+        self.assertFalse(os.path.exists(self.conf_file))
+
+    @mock.patch('builtins.open', side_effect=IOError("read failure"))
+    @mock.patch('software.utilities.migrate.os.path.exists',
+                return_value=True)
+    def test_io_error_is_not_fatal(self, _mock_exists, _mock_open):
+        update_sysinv_conf_default("24.09")
 
 
 class TestMigrateHieraData(unittest.TestCase):
