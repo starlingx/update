@@ -215,12 +215,8 @@ def use_etcdutl(etcd_version):
     return (major, minor) >= (3, 6)
 
 
-def get_fixed_0_address():
-    """Resolve the controller-0 cluster-host address, bracketed when IPv6.
-
-    The ipwrap filter used elsewhere is deliberately avoided here; plain
-    formatting keeps this script free of ansible collection dependencies.
-    """
+def get_fixed_0_ip():
+    """Resolve the controller-0 cluster-host address, unbracketed."""
     try:
         results = socket.getaddrinfo(CONTROLLER_0_CLUSTER_HOST, None)
     except socket.gaierror as ex:
@@ -228,10 +224,17 @@ def get_fixed_0_address():
                         % (CONTROLLER_0_CLUSTER_HOST, ex))
     if not results:
         raise Exception("No address returned for %s" % CONTROLLER_0_CLUSTER_HOST)
+    return results[0][4][0]
 
-    family, _, _, _, sockaddr = results[0]
-    address = sockaddr[0]
-    if family == socket.AF_INET6:
+
+def get_fixed_0_address():
+    """The controller-0 cluster-host address for a URL, bracketed when IPv6.
+
+    The ipwrap filter used elsewhere is deliberately avoided here; plain
+    formatting keeps this script free of ansible collection dependencies.
+    """
+    address = get_fixed_0_ip()
+    if ':' in address:
         address = "[%s]" % address
     return address
 
@@ -530,7 +533,7 @@ def ensure_fixed_env_file():
 
     peer_url = get_fixed_0_peer_url()
     client_url = get_fixed_0_client_url()
-    issue_member_pair(get_fixed_0_address())
+    issue_member_pair(get_fixed_0_ip())
     member_cert, member_key = get_member_tls_pair()
 
     settings = [
