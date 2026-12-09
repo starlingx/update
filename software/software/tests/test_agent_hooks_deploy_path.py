@@ -209,16 +209,6 @@ class TestUpdateKernelParametersHook(unittest.TestCase):
                           self.hook.remove_intel_idle_if_set,
                           "intel_idle.max_cstate=0")
 
-    @mock.patch.object(UpdateKernelParametersHook, "get_platform_conf",
-                       return_value="controller,worker")
-    def test_check_subfunction_worker_true(self, _conf):
-        self.assertTrue(self.hook.check_subfunction_worker())
-
-    @mock.patch.object(UpdateKernelParametersHook, "get_platform_conf",
-                       return_value="controller")
-    def test_check_subfunction_worker_false(self, _conf):
-        self.assertFalse(self.hook.check_subfunction_worker())
-
 
 class TestKernelParamsBackupRestore(unittest.TestCase):
 
@@ -233,96 +223,6 @@ class TestKernelParamsBackupRestore(unittest.TestCase):
     def test_restore_kernel_params_subprocess_error(self, _run):
         self.assertRaises(subprocess.CalledProcessError,
                           self.hook.restore_kernel_params)
-
-
-class TestMountUnmountPlatformDir(unittest.TestCase):
-
-    def setUp(self):
-        self.hook = UpdateKernelParametersHook(ATTRS)
-
-    @mock.patch("subprocess.run",
-                side_effect=subprocess.CalledProcessError(
-                    1, "cmd", stderr=b"err"))
-    @mock.patch("os.makedirs")
-    def test_mount_platform_dir_error(self, _mkdirs, _run):
-        self.assertRaises(subprocess.CalledProcessError,
-                          self.hook.mount_platform_dir)
-
-    @mock.patch("subprocess.run",
-                side_effect=subprocess.CalledProcessError(
-                    1, "cmd", stderr=b"err"))
-    def test_umount_platform_dir_error(self, _run):
-        self.assertRaises(subprocess.CalledProcessError,
-                          self.hook.umount_platform_dir)
-
-
-class TestGetHieradataFile(unittest.TestCase):
-
-    def setUp(self):
-        self.hook = UpdateKernelParametersHook(ATTRS)
-
-    @mock.patch("builtins.open",
-                mock.mock_open(read_data="myhost\n"))
-    def test_get_hieradata_file(self):
-        result = self.hook.get_hieradata_file()
-        self.assertIn("myhost.yaml", result)
-
-    @mock.patch("builtins.open", side_effect=FileNotFoundError)
-    def test_get_hieradata_file_missing(self, _open):
-        self.assertRaises(FileNotFoundError,
-                          self.hook.get_hieradata_file)
-
-
-class TestCheckBiosCstate(unittest.TestCase):
-
-    def setUp(self):
-        self.hook = UpdateKernelParametersHook(ATTRS)
-
-    @mock.patch.object(UpdateKernelParametersHook,
-                       "get_hieradata_file",
-                       return_value="/opt/platform/puppet"
-                       "/10.0/hieradata/h.yaml")
-    @mock.patch("os.path.exists", return_value=True)
-    @mock.patch("subprocess.check_output",
-                return_value=b"platform::bios_cstate: true\n")
-    def test_check_bios_cstate_true(self, _check, _exists, _hiera):
-        self.assertTrue(self.hook.check_bios_cstate())
-
-    @mock.patch.object(UpdateKernelParametersHook,
-                       "get_hieradata_file",
-                       return_value="/opt/platform/puppet"
-                       "/10.0/hieradata/h.yaml")
-    @mock.patch("os.path.exists", return_value=True)
-    @mock.patch("subprocess.check_output",
-                side_effect=subprocess.CalledProcessError(1, "grep"))
-    def test_check_bios_cstate_not_found(self, _check, _exists, _hiera):
-        self.assertFalse(self.hook.check_bios_cstate())
-
-
-class TestCheckPowerManagement(unittest.TestCase):
-
-    def setUp(self):
-        self.hook = UpdateKernelParametersHook(ATTRS)
-
-    @mock.patch.object(UpdateKernelParametersHook,
-                       "get_hieradata_file",
-                       return_value="/opt/platform/puppet"
-                       "/10.0/hieradata/h.yaml")
-    @mock.patch("os.path.exists", return_value=True)
-    @mock.patch("subprocess.check_output",
-                return_value=b"power-management: enabled\n")
-    def test_check_power_management_enabled(self, _check, _exists, _hiera):
-        self.assertTrue(self.hook.check_power_management())
-
-    @mock.patch.object(UpdateKernelParametersHook,
-                       "get_hieradata_file",
-                       return_value="/opt/platform/puppet"
-                       "/10.0/hieradata/h.yaml")
-    @mock.patch("os.path.exists", return_value=True)
-    @mock.patch("subprocess.check_output",
-                side_effect=subprocess.CalledProcessError(1, "grep"))
-    def test_check_power_management_not_found(self, _check, _exists, _hiera):
-        self.assertFalse(self.hook.check_power_management())
 
 
 class TestReconfigureKernelHook(unittest.TestCase):

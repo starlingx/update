@@ -452,39 +452,6 @@ class RestorePlatformConfPermissionHook(BaseHook):
             raise
 
 
-class RemoveMetapackageInitialSetupFlagHook(BaseHook):
-    """
-    Remove the metapackage initial-setup flag on rollback to 25.09.
-
-    The flag does not exist in 25.09, which has no concept of metapackages.
-    It is removed from the to-release ostree deployment (/ostree/1), not the
-    live filesystem, because the hook runs pre-reboot while the from-release
-    is still the running rootfs; the change must take effect after rebooting
-    into the to-release.
-    """
-
-    METAPACKAGE_INITIAL_SETUP_FLAG = os.path.join(
-        BaseHook.PLATFORM_CONF_PATH, ".metapackage_initial_setup")
-
-    def run(self):
-        if self._to_release != "25.09":
-            LOG.info("to_release is %s, not 25.09; nothing to do"
-                     % self._to_release)
-            return
-
-        target = self.get_new_deploy_path(self.METAPACKAGE_INITIAL_SETUP_FLAG)
-        try:
-            os.remove(target)
-            LOG.info("Removed metapackage initial-setup flag at %s" % target)
-        except FileNotFoundError:
-            LOG.info("Metapackage initial-setup flag %s not present; nothing "
-                     "to remove" % target)
-        except Exception as e:
-            # A stale flag is low-consequence; do not fail the rollback over it.
-            LOG.exception("Failed to remove metapackage initial-setup flag "
-                          "%s: %s" % (target, e))
-
-
 class RemoveDpllMgrRollbackHook(BaseHook):
     """
     Remove the dpll-mgr service files left in /etc when rolling back to a
@@ -783,8 +750,8 @@ class UpdateKernelParametersHook(BaseHook):
                 break
         return amd_pstate
 
-    # TODO(sbhardwa): Remove when 25.09 and 26.03 are no longer
-    # supported from releases.
+    # TODO(sbhardwa): Remove when 26.03 is no longer a supported from
+    # release.
     def add_amd_pstate_if_not_set(self, kernel_params: str) -> None:
         """Add amd_pstate=passive to GRUB if not already set.
 
@@ -822,77 +789,6 @@ class UpdateKernelParametersHook(BaseHook):
                 break
         return intel_idle
 
-    def check_subfunction_worker(self) -> bool:
-        worker = 'worker' in self.get_platform_conf("subfunction")
-        return worker
-
-    def mount_platform_dir(self):
-        os.makedirs(self.PLATFORM_DIR, exist_ok=True)
-
-        cmd = f"nfs-mount controller-platform-nfs:{self.PLATFORM_DIR} {self.PLATFORM_DIR}"
-
-        try:
-            subprocess.run(cmd, shell=True, check=True, capture_output=True)
-
-        except subprocess.CalledProcessError as e:
-            msg = ("Failed to run %s: rc=%s, output=%s"
-                   % (cmd, e.returncode, e.stderr.decode("utf-8")))
-            LOG.exception(msg)
-            raise
-
-        except Exception as e:
-            err = str(e)
-            msg = f"Failed to '{cmd}'. Error = {err}"
-            LOG.exception(msg)
-            raise
-
-        else:
-            LOG.info(f"Success to '{cmd}'")
-
-    def umount_platform_dir(self):
-        cmd = f"umount {self.PLATFORM_DIR}"
-
-        try:
-            subprocess.run(cmd, shell=True, check=True, capture_output=True)
-
-        except subprocess.CalledProcessError as e:
-            msg = ("Failed to run %s: rc=%s, output=%s"
-                   % (cmd, e.returncode, e.stderr.decode("utf-8")))
-            LOG.exception(msg)
-            raise
-
-        except Exception as e:
-            err = str(e)
-            msg = f"Failed to '{cmd}'. Error = {err}"
-            LOG.exception(msg)
-            raise
-
-        LOG.info(f"Success to '{cmd}'")
-
-    def get_hieradata_file(self) -> str:
-        HIERADATA_PATH = f"/opt/platform/puppet/{self._to_release}/hieradata/"
-        HOSTNAME_FILE_PATH = "/etc/hostname"
-
-        try:
-            with open(HOSTNAME_FILE_PATH, 'r') as f:
-                hostname = f.read().strip()
-
-            hieradata_file_name = f"{hostname}.yaml"
-            hieradata_file = os.path.join(HIERADATA_PATH, hieradata_file_name)
-
-            return hieradata_file
-
-        except FileNotFoundError:
-            msg = f"Error: Hostname file not found at {HOSTNAME_FILE_PATH}"
-            LOG.exception(msg)
-            raise
-
-        except Exception as e:
-            err = str(e)
-            msg = f"An unexpected error occurred while reading hostname. Error = {err}"
-            LOG.exception(msg)
-            raise
-
     def remove_intel_idle_if_set(self, intel_idle: str) -> None:
         if not intel_idle:
             LOG.info("Do nothing. Kernel param 'intel_idle.max_cstate' is already not set.")
@@ -920,127 +816,6 @@ class UpdateKernelParametersHook(BaseHook):
 
         else:
             LOG.info(f"Successfully remove kernel parameter '{intel_idle_key}'")
-
-    def check_bios_cstate(self) -> bool:
-        YAML_FILE = self.get_hieradata_file()
-        mount_platform_dir_flag = False
-
-        if not os.path.exists(YAML_FILE):
-            self.mount_platform_dir()
-            mount_platform_dir_flag = True
-
-        cmd = f"sudo grep bios_cstate {YAML_FILE}"
-
-        try:
-            output_bytes = subprocess.check_output(
-                cmd,
-                shell=True,  # Critical for the pipe command
-                stderr=subprocess.STDOUT  # Combine stderr with stdout for easier capture/debugging
-            )
-            output = output_bytes.decode('utf-8').strip()
-
-        except subprocess.CalledProcessError as e:
-            # grep returns a non-zero exit code (1) if it doesn't find a match.
-            err = str(e)
-            msg = f"Command '{cmd}' failed (grep found no match or other issue): {err}"
-            LOG.info(msg)
-            if mount_platform_dir_flag:
-                self.umount_platform_dir()
-            return False
-
-        except Exception as e:
-            # Handle other errors
-            err = str(e)
-            msg = f"Failed to run command '{cmd}' - {err}"
-            LOG.exception(msg)
-            if mount_platform_dir_flag:
-                self.umount_platform_dir()
-            raise
-
-        if mount_platform_dir_flag:
-            self.umount_platform_dir()
-
-        return "true" in output
-
-    def check_power_management(self) -> bool:
-        YAML_FILE = self.get_hieradata_file()
-        mount_platform_dir_flag = False
-
-        if not os.path.exists(YAML_FILE):
-            self.mount_platform_dir()
-            mount_platform_dir_flag = True
-
-        cmd = f"sudo grep power-management {YAML_FILE}"
-
-        try:
-            output_bytes = subprocess.check_output(
-                cmd,
-                shell=True,  # Critical for the pipe command
-                stderr=subprocess.STDOUT  # Combine stderr with stdout for easier capture/debugging
-            )
-            output = output_bytes.decode('utf-8').strip()
-
-        except subprocess.CalledProcessError as e:
-            # grep returns a non-zero exit code (1) if it doesn't find a match.
-            err = str(e)
-            msg = f"Command '{cmd}' failed (grep found no match or other issue): {err}"
-            LOG.info(msg)
-            if mount_platform_dir_flag:
-                self.umount_platform_dir()
-            return False
-
-        except Exception as e:
-            # Handle other errors
-            err = str(e)
-            msg = f"Failed to run command '{cmd}' - {err}"
-            LOG.exception(msg)
-            if mount_platform_dir_flag:
-                self.umount_platform_dir()
-            raise
-
-        if mount_platform_dir_flag:
-            self.umount_platform_dir()
-
-        return "enabled" in output
-
-    def add_intel_idle_if_needed(self):
-        if not self.check_subfunction_worker():
-            LOG.info("Do nothing. The worker personality is not set for this node.")
-            return
-
-        kernel_params = self.read_kernel_parameters()
-        intel_idle = self.read_intel_idle(kernel_params)
-        if intel_idle:
-            LOG.info(f"Do nothing. Kernel param '{intel_idle}' is already set.")
-            return
-
-        bios_cstate = self.check_bios_cstate()
-        power_management = self.check_power_management()
-
-        # Logic replicated from puppet-manifests/src/modules/platform/manifests/compute.pp
-        # to ensure consistent verification for the rollback process.
-        if not power_management and bios_cstate:
-            intel_idle_key = 'intel_idle.max_cstate=0'
-        else:
-            intel_idle_key = ''
-
-        try:
-            if intel_idle_key:
-                LOG.info(f"Adding kernel parameter '{intel_idle_key}'")
-                cmd = f"python /usr/local/bin/puppet-update-grub-env.py --add-kernelparams {intel_idle_key}"
-                subprocess.run(cmd, shell=True, check=True, capture_output=True)
-                LOG.info(f"Successfully added kernel parameter '{intel_idle_key}'")
-            else:
-                LOG.info("Do nothing. Kernel param intel_idle.max_cstate does not need to be set")
-
-        except subprocess.CalledProcessError as e:
-            msg = ("Failed to run puppet-update-grub-env.py: rc=%s, output=%s"
-                   % (e.returncode, e.stderr.decode("utf-8")))
-            LOG.exception(msg)
-        except Exception as e:
-            err = str(e)
-            msg = f"Failed to update {intel_idle_key} kernel parameter. Error = {err}"
-            LOG.exception(msg)
 
     def backup_kernel_params(self, kernel_params: str):
         os.makedirs(self.BACKUP_DIR, exist_ok=True)
@@ -1081,21 +856,17 @@ class UpdateKernelParametersHook(BaseHook):
             intel_idle = self.read_intel_idle(kernel_params)
             self.remove_intel_idle_if_set(intel_idle)
 
-            # TODO(sbhardwa): Remove when 25.09 and 26.03 are no longer
-            # supported from releases.
+            # TODO(sbhardwa): Remove when 26.03 is no longer a supported
+            # from release.
             # Add amd_pstate=passive (new in 26.10) to GRUB.
             # The DB record is inserted by
             # 43-add-missing-service-parameters.py during migrate
-            # (deploy start) via direct SQL insert.
-            if self._to_release == '26.10':
+            # (deploy start) via direct SQL insert. Releases from 26.10
+            # onwards already have it, so only 26.03 needs it added.
+            if self._from_release == '26.03':
                 self.add_amd_pstate_if_not_set(kernel_params)
         elif self._action == HookManager.MAJOR_RELEASE_ROLLBACK:
             self.restore_kernel_params()
-            # TODO(jtognoll): remove when 25.09 is no longer a supported from
-            # release.
-            # NOTE(bqian): keep for 25.09 to 26.09 upgrade/rollback
-            if self._to_release == '25.09':
-                self.add_intel_idle_if_needed()
 
 
 class ReconfigureKernelHook(BaseHook):
@@ -1190,120 +961,6 @@ class UpdateGrubConfigHook(BaseHook):
             LOG.error("Failed to update system_mode in boot.env: %s", e.stderr)
 
 
-class UpdateEfiBootFilesHook(BaseHook):
-    """
-    Update EFI boot binaries (grubx64.efi, bootx64.efi, etc.) from the
-    to-release ostree deployment using a safe backup + atomic swap pattern.
-
-    This is necessary because the bootloader (GRUB) must be compatible with
-    the new kernel/initramfs.
-
-    Strategy:
-      1. Create a staging directory (BOOT_NEW) with current BOOT contents
-      2. Selectively overwrite EFI files from the to-release deployment
-      3. Copy grub.cfg.stx from pxeboot as grub.cfg
-      4. Atomic swap: BOOT -> BOOT_BKP, BOOT_NEW -> BOOT
-      5. Sync to flush to disk
-
-    On failure before the swap, the original BOOT is untouched.
-    On failure after the swap, BOOT_BKP allows manual recovery.
-    """
-
-    EFI_PATH = "/boot/efi/EFI/BOOT"
-    EFI_BKP_PATH = "/boot/efi/EFI/BOOT_BKP"
-    EFI_NEW_PATH = "/boot/efi/EFI/BOOT_NEW"
-    OSTREE_EFI_PATH = "/usr/lib/ostree-boot/efi/EFI/BOOT"
-    GRUB_CFG_STX_PATH = "/var/pxeboot/pxelinux.cfg.files/grub.cfg.stx"
-
-    # Files to selectively copy from the new deployment
-    EFI_FILES_TO_COPY = [
-        "bootx64.efi",
-        "bootx64-nosig.efi",
-        "grubx64.efi",
-        "LockDown.efi",
-        "LockDown.efi.sig",
-        "mmx64.efi",
-        "grub.cfg",
-    ]
-
-    def _get_source_dir(self):
-        """Return the ostree deployment directory containing new EFI files."""
-        return os.path.join(self.TO_RELEASE_OSTREE_DIR, self.OSTREE_EFI_PATH.lstrip('/'))
-
-    def _get_grub_cfg_source(self):
-        """Return the path to grub.cfg.stx in the to-release deployment."""
-        return os.path.join(self.TO_RELEASE_OSTREE_DIR, self.GRUB_CFG_STX_PATH.lstrip('/'))
-
-    def _cleanup_stale_dirs(self):
-        """Remove leftover staging/backup dirs from a previous failed run."""
-        for path in (self.EFI_NEW_PATH, self.EFI_BKP_PATH):
-            if os.path.exists(path):
-                LOG.info("Removing stale directory %s" % path)
-                shutil.rmtree(path)
-
-    def run(self):
-        # TODO(lbonatti): Remove when stx11 is not supported as from side.
-        if self._from_release != "25.09" and self._to_release != "25.09":
-            LOG.info("UpdateEfiBootFilesHook: nothing to do for this release transition.")
-            return
-
-        LOG.info("Starting UpdateEfiBootFilesHook.")
-
-        source_dir = self._get_source_dir()
-        if not os.path.isdir(source_dir):
-            LOG.warning("Source EFI directory not found: %s, skipping hook" % source_dir)
-            return
-
-        try:
-            # Clean up any leftover dirs from a previous failed attempt
-            self._cleanup_stale_dirs()
-
-            # Step 1: Create staging dir with current BOOT contents
-            LOG.info("Creating staging directory %s" % self.EFI_NEW_PATH)
-            shutil.copytree(self.EFI_PATH, self.EFI_NEW_PATH, symlinks=True)
-
-            # Step 2: Selectively copy new EFI files into staging dir
-            for filename in self.EFI_FILES_TO_COPY:
-                src_file = os.path.join(source_dir, filename)
-                if os.path.exists(src_file):
-                    dst_file = os.path.join(self.EFI_NEW_PATH, filename)
-                    shutil.copy2(src_file, dst_file)
-                    LOG.info("Copied %s from to-release" % filename)
-                else:
-                    LOG.info("File %s not found in source, skipping" % filename)
-
-            # Step 3: Copy grub.cfg.stx from pxeboot as grub.cfg
-            grub_cfg_src = self._get_grub_cfg_source()
-            if os.path.isfile(grub_cfg_src):
-                dst_grub_cfg = os.path.join(self.EFI_NEW_PATH, "grub.cfg")
-                shutil.copy2(grub_cfg_src, dst_grub_cfg)
-                LOG.info("Copied grub.cfg.stx as grub.cfg")
-            else:
-                LOG.warning("grub.cfg.stx not found at %s" % grub_cfg_src)
-
-            # Step 4: Atomic swap (BOOT -> BOOT_BKP, BOOT_NEW -> BOOT)
-            LOG.info("Performing atomic swap of EFI directories")
-            os.rename(self.EFI_PATH, self.EFI_BKP_PATH)
-            os.rename(self.EFI_NEW_PATH, self.EFI_PATH)
-
-            # Step 5: Sync to flush changes to disk
-            subprocess.run(["sync", "-f", self.EFI_PATH], check=True)
-
-            LOG.info("UpdateEfiBootFilesHook completed successfully. "
-                     "Backup at %s" % self.EFI_BKP_PATH)
-
-        except Exception as e:
-            LOG.exception("UpdateEfiBootFilesHook failed: %s" % e)
-            # Attempt recovery if swap was partially done
-            if not os.path.exists(self.EFI_PATH) and os.path.exists(self.EFI_BKP_PATH):
-                LOG.info("Attempting recovery: restoring BOOT from backup")
-                os.rename(self.EFI_BKP_PATH, self.EFI_PATH)
-            # Clean up staging dir if it still exists
-            if os.path.exists(self.EFI_NEW_PATH):
-                shutil.rmtree(self.EFI_NEW_PATH, ignore_errors=True)
-            raise
-
-
 class CreateUSMUpgradeInProgressFlag(BaseHook):
     USM_UPGRADE_IN_PROGRESS_FLAG = os.path.join(BaseHook.PLATFORM_CONF_PATH,
                                                 ".usm_upgrade_in_progress")
@@ -1312,22 +969,6 @@ class CreateUSMUpgradeInProgressFlag(BaseHook):
         flag_file = "%s/%s" % (self.TO_RELEASE_OSTREE_DIR, self.USM_UPGRADE_IN_PROGRESS_FLAG)
         with open(flag_file, "w") as _:
             LOG.info("Created %s flag" % flag_file)
-
-
-# TODO(mdecastr): Remove when stx 11 (25.09) is not supported as from side.
-class CreateKubeApiserverPortUpdatedFlag(BaseHook):
-    def __init__(self, attrs):
-        super().__init__(attrs)
-        self.KUBE_APISERVER_PORT_UPDATED_FLAG = \
-            os.path.join(BaseHook.PLATFORM_CONF_PATH, ".upgrade_kube_apiserver_port_updated")
-
-    def run(self):
-        if (self._to_release == '25.09' and
-                self.get_platform_conf("nodetype") == self.CONTROLLER):
-            flag_file = "%s/%s" % (self.TO_RELEASE_OSTREE_DIR,
-                                   self.KUBE_APISERVER_PORT_UPDATED_FLAG)
-            with open(flag_file, "w") as _:
-                LOG.info("Created %s flag" % flag_file)
 
 
 class DeleteControllerFeedRemoteHook(BaseHook):
@@ -1434,39 +1075,6 @@ class SSSDCacheCleanupRollBackHook(BaseHook):
             for db_file in glob.glob(full_pattern):
                 self._delete_file(db_file)
         LOG.info("SSSDCacheCleanupRollBackHook finished.")
-
-
-class OOTDriverHook(BaseHook):
-    """
-    Hook to remove out-of-tree driver kernel parameters during upgrade.
-    """
-
-    PARAM_NAME = "out-of-tree-drivers"
-
-    def _remove_kernel_param(self):
-        try:
-            cmd = (
-                "python /usr/local/bin/puppet-update-grub-env.py "
-                f"--remove-kernelparams {self.PARAM_NAME}"
-            )
-            subprocess.run(cmd, shell=True, check=True, capture_output=True)
-            LOG.info("Removed kernel parameter: %s", self.PARAM_NAME)
-        except subprocess.CalledProcessError as e:
-            LOG.exception(
-                "Failed to remove kernel parameter %s: %s",
-                self.PARAM_NAME, str(e)
-            )
-
-    def run(self):
-        # NOTE(bqian): keep for 25.09 to 26.09
-        if self._from_release == "25.09":
-            # Upgrade path: remove kernel param
-            self._remove_kernel_param()
-            LOG.info("Upgrade OOTDriverHook completed.")
-        else:
-            LOG.info(
-                "OOTDriverHook: nothing to do for this release transition."
-            )
 
 
 class KubeletUpgradeHook(BaseHook):
@@ -1940,9 +1548,9 @@ class OpenstackConfHook(BaseHook):
     )
 
     # Release versions for exclusion mapping
-    RELEASE_N = "26.10"
-    RELEASE_N1 = "26.03"
-    RELEASE_N2 = "25.09"
+    RELEASE_N = "27.03"
+    RELEASE_N1 = "26.10"
+    RELEASE_N2 = "26.03"
 
     # Staging area for generated conf files and backups.
     BACKUP_SUFFIX = ".pre-upgrade"
@@ -2287,68 +1895,26 @@ class OpenstackConfHook(BaseHook):
         self._deploy_host_restore(self.TO_RELEASE_OSTREE_DIR)
 
 
-# TODO(kssurkar): Remove when stx.11 is no longer a supported from-release.
 class EtcdUpgradeRollbackHook(BaseHook):
     """Manage etcd stage0 symlink during upgrade/rollback.
 
     On upgrade:
-      - If the stage0 symlink already exists (stx.12+), nothing to do.
-      - If not (stx.11), creates it using a known etcd version from
-        ETCD_KNOWN_VERSIONS. The version is hardcoded because
-        /opt/platform/ (DRBD) is inaccessible on standby controllers
-        during deploy-host, so hieradata cannot be read.
+      - The stage0 symlink already exists (stx.12+), so nothing to do.
 
     On rollback:
-      - Always removes the stage0 symlink.
-      - For stx.12: puppet recreates it on boot from hieradata.
-      - For stx.11: the symlink is not used by that release.
+      - Always removes the stage0 symlink; puppet recreates it on boot
+        from hieradata.
     """
 
     ETCD_PATH = "/var/lib/etcd"
     ETCD_STAGE0_LINK = "/var/lib/etcd/stage0"
     ETCD_VERSIONED_BINARIES_ROOT = "/usr/local/etcd/"
 
-    # Known etcd versions for releases without versioned etcd
-    # infrastructure (no stage0 symlink, no /usr/local/etcd/).
-    # Only stx.11 needs this; stx.12+ already has the symlink.
-    ETCD_KNOWN_VERSIONS = {
-        "25.09": "3.4.37",
-    }
-
-    def _create_stage0_symlink(self, etcd_version, check_root="/"):
-        """Create /var/lib/etcd/stage0 symlink.
-
-        The symlink format is:
-        /var/lib/etcd/stage0 -> /usr/local/etcd/<version>/stage0
-
-        The check_root parameter is used to verify the target exists
-        before creating the symlink.
-        """
-        symlink_target = os.path.join(
-            self.ETCD_VERSIONED_BINARIES_ROOT, etcd_version, "stage0")
-        check_path = os.path.join(check_root, symlink_target.lstrip('/'))
-        if not os.path.exists(check_path):
-            LOG.warning("etcd stage0 target not found at %s" % check_path)
-            return False
-
-        os.makedirs(self.ETCD_PATH, exist_ok=True)
-        if os.path.islink(self.ETCD_STAGE0_LINK):
-            os.unlink(self.ETCD_STAGE0_LINK)
-        elif os.path.exists(self.ETCD_STAGE0_LINK):
-            os.remove(self.ETCD_STAGE0_LINK)
-
-        os.symlink(symlink_target, self.ETCD_STAGE0_LINK)
-        LOG.info("Created etcd stage0 symlink: %s -> %s"
-                 % (self.ETCD_STAGE0_LINK, symlink_target))
-        return True
-
     def _upgrade(self):
         """Ensure etcd symlink exists for upgrade path.
 
-        For stx.12+: the symlink already exists, nothing to do.
-        For stx.11: no versioned etcd infrastructure exists, so the
-        symlink must be created using the known version from
-        ETCD_KNOWN_VERSIONS.
+        For stx.12+ (the only supported from-releases) the symlink
+        already exists, so there is nothing to do.
         """
         LOG.info("Starting EtcdUpgradeRollbackHook upgrade.")
         if os.path.exists(self.ETCD_STAGE0_LINK):
@@ -2356,27 +1922,15 @@ class EtcdUpgradeRollbackHook(BaseHook):
                      % os.readlink(self.ETCD_STAGE0_LINK))
             return
 
-        # Symlink absent means from_release lacks versioned etcd
-        # infrastructure (i.e., stx.11). Use known version.
-        etcd_version = self.ETCD_KNOWN_VERSIONS.get(self._from_release)
-        if not etcd_version:
-            LOG.warning("No known etcd version for %s and no "
-                        "symlink exists, skipping" % self._from_release)
-            return
-
-        LOG.info("Creating stage0 symlink with version %s "
-                 "for from_release %s"
-                 % (etcd_version, self._from_release))
-        self._create_stage0_symlink(etcd_version,
-                                    check_root=self.TO_RELEASE_OSTREE_DIR)
+        LOG.warning("etcd stage0 symlink does not exist for from_release "
+                    "%s, skipping" % self._from_release)
         LOG.info("EtcdUpgradeRollbackHook upgrade finished.")
 
     def _rollback(self):
         """Remove etcd stage0 symlink during rollback.
 
-        The symlink is always removed because:
-        - stx.12: puppet recreates it on boot from hieradata.
-        - stx.11: does not use versioned etcd, symlink not needed.
+        The symlink is always removed because puppet recreates it on
+        boot from hieradata.
         """
         LOG.info("Starting EtcdUpgradeRollbackHook rollback.")
 
@@ -2544,9 +2098,7 @@ class HookManager(object):
             CopyPxeFilesHook,
             UpdateKernelParametersHook,
             ReconfigureKernelHook,
-            OOTDriverHook,
             UpdateGrubConfigHook,
-            UpdateEfiBootFilesHook,
             EnableNewServicesHook,
             DeleteControllerFeedRemoteHook,
             FixedEtcMergeHook,
@@ -2565,10 +2117,8 @@ class HookManager(object):
             ReconfigureKernelHook,
             UpdateKernelParametersHook,
             UpdateGrubConfigHook,
-            UpdateEfiBootFilesHook,
             DeleteControllerFeedRemoteHook,
             FixedEtcMergeRollBackHook,
-            CreateKubeApiserverPortUpdatedFlag,
             NtpToNtpsecMigrationHook,
             EtcdUpgradeRollbackHook,
             LdapConfigHook,
@@ -2577,7 +2127,6 @@ class HookManager(object):
             CgroupBootParamsHook,
             SSSDCacheCleanupRollBackHook,
             RestorePlatformConfPermissionHook,
-            RemoveMetapackageInitialSetupFlagHook,
             RemoveDpllMgrRollbackHook,
             # keep last before UsmInitHook so that a failure here
             # fails deploy host after all other rollback steps ran
