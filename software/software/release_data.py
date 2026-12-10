@@ -266,6 +266,8 @@ class SWRelease(object):
 
     @property
     def reboot_required(self):
+        # software_client.release_file._reboot_required applies the same rule
+        # to patch files that are not uploaded: keep both in sync
         if self.is_product_release:
             rr = self._metapackage_based_rr()
         else:

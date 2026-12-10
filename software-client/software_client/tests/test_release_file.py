@@ -43,22 +43,54 @@ PATCH_XML = b"""<product>
 </product>"""
 
 
-def make_patch(path, metadata_xml=PATCH_XML, extra=b""):
-    """Build a patch in the real layout: gzip tar with metadata.tar inside"""
-    def add(tar, name, data):
-        info = tarfile.TarInfo(name)
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
+def make_tar(files, mode="w"):
+    """Content of a tar archive with the files of a {name: content} dict"""
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode=mode) as tar:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return data.getvalue()
 
-    metadata = io.BytesIO()
-    with tarfile.open(fileobj=metadata, mode="w") as tar:
-        if metadata_xml is not None:
-            add(tar, "metadata.xml", metadata_xml)
-    with tarfile.open(path, "w:gz") as tar:
-        add(tar, "software.tar", b"")
-        add(tar, "metadata.tar", metadata.getvalue())
-        if extra:
-            add(tar, "extra.tar", extra)
+
+def make_deb(name, metadata_xml, data=None, data_name="data.tar.xz"):
+    """A metapackage .deb in the real layout: an ar archive with data.tar.xz"""
+    path = "./usr/local/share/metapackages/27.03.1/%s/metadata.xml" % name
+    if data is None:
+        data = make_tar({path: metadata_xml} if metadata_xml else {}, "w:xz")
+    deb = b"!<arch>\n"
+    for member, content in (("debian-binary", b"2.0\n"), ("control.tar.xz", make_tar({}, "w:xz")),
+                            (data_name, data)):
+        deb += ("%-16s%-12s%-6s%-6s%-8s%-10s`\n" % (member, 0, 0, 0, 644, len(content))).encode()
+        deb += content + b"\n" * (len(content) % 2)
+    return deb
+
+
+def product_patch_xml(metapackages, extra_content=""):
+    """Release metadata of a product release patch, as built by patch-builder"""
+    return ("<product><id>starlingx-27.03.1</id><sw_version>27.03.1</sw_version>"
+            "<metapackages>%s</metapackages><extra_content>%s</extra_content></product>"
+            % ("".join("<pkg>%s</pkg>" % mp for mp in metapackages), extra_content)).encode()
+
+
+def metapackage_xml(reboot_required, deployable):
+    return ("<metapackage><reboot_required>%s</reboot_required><deployable>%s</deployable>"
+            "</metapackage>" % (reboot_required, deployable)).encode()
+
+
+def make_patch(path, metadata_xml=PATCH_XML, extra=b"", metapackages=None, debs=None, order=None):
+    """Build a patch in the real layout: a gzip tar with software.tar, metadata.tar
+    and, for a kernel patch, extra.tar. metapackages is a {name: metadata xml} dict.
+    """
+    debs = dict(debs or {}, **{"meta-%s_27.03.1_all.deb" % mp: make_deb(mp, xml)
+                               for mp, xml in (metapackages or {}).items()})
+    debs["sysinv_1.0-1_all.deb"] = b"not a metapackage"
+    members = {"software.tar": make_tar(debs), "extra.tar": extra,
+               "metadata.tar": make_tar({"metadata.xml": metadata_xml} if metadata_xml is not None else {})}
+    order = order or ["software.tar", "metadata.tar"] + (["extra.tar"] if extra else [])
+    with open(path, "wb") as f:
+        f.write(make_tar({name: members[name] for name in order}, "w:gz"))
 
 
 class TestReleaseFile(unittest.TestCase):
@@ -95,12 +127,14 @@ class TestReleaseFile(unittest.TestCase):
         iso = self._iso({"/upgrades/starlingx-26.10.100-metadata.xml": PREPATCHED_ISO_XML,
                          "/upgrades/metadata.xml": BUILD_XML})
         self.assertEqual({"file": iso, "type": "iso", "release_id": "starlingx-26.10.100",
-                          "sw_version": "26.10.100", "prepatched_iso": True},
+                          "sw_version": "26.10.100", "prepatched_iso": True, "reboot_required": True},
                          release_file.get_release_info(iso))
 
     def test_ga_iso(self):
         iso = self._iso({"/upgrades/starlingx-27.03.0-metadata.xml": GA_ISO_XML})
-        self.assertIs(False, release_file.get_release_info(iso)["prepatched_iso"])
+        info = release_file.get_release_info(iso)
+        # A release uploaded from an ISO requires a reboot, as in software list
+        self.assertEqual((False, True), (info["prepatched_iso"], info["reboot_required"]))
 
     def test_legacy_iso(self):
         iso = self._iso({"/upgrades/starlingx-26.03.200-metadata.xml": LEGACY_ISO_XML})
@@ -124,7 +158,7 @@ class TestReleaseFile(unittest.TestCase):
     def test_pre_usm_iso(self):
         iso = self._iso({"/upgrades/metadata.xml": BUILD_XML})
         self.assertEqual({"file": iso, "type": "iso", "release_id": "starlingx-26.10.0",
-                          "sw_version": "26.10.0", "prepatched_iso": None},
+                          "sw_version": "26.10.0", "prepatched_iso": None, "reboot_required": True},
                          release_file.get_release_info(iso))
 
     def test_iso_without_release_metadata(self):
@@ -147,15 +181,20 @@ class TestReleaseFile(unittest.TestCase):
     def test_patch(self):
         patch = self._patch()
         self.assertEqual({"file": patch, "type": "patch", "release_id": "starlingx-26.10.100",
-                          "sw_version": "26.10.100", "prepatched_iso": None},
+                          "sw_version": "26.10.100", "prepatched_iso": None, "reboot_required": False},
                          release_file.get_release_info(patch))
 
     def test_patch_read_stops_at_metadata_tar(self):
-        # A patch cut off inside extra.tar is still read
-        patch = self._patch(extra=os.urandom(2 * 1024 * 1024))
-        with open(patch, "r+b") as f:
-            f.truncate(os.path.getsize(patch) // 2)
-        self.assertEqual("starlingx-26.10.100", release_file.get_release_info(patch)["release_id"])
+        # A legacy or product patch cut off inside its last extra.tar is still read
+        for metadata_xml, expected in ((PATCH_XML, ("starlingx-26.10.100", False)),
+                                       (product_patch_xml(["infra"]), ("starlingx-27.03.1", False))):
+            with self.subTest(expected=expected):
+                patch = self._patch(metadata_xml=metadata_xml, extra=os.urandom(2 * 1024 * 1024),
+                                    metapackages={"infra": metapackage_xml("N", "Y")})
+                with open(patch, "r+b") as f:
+                    f.truncate(os.path.getsize(patch) // 2)
+                info = release_file.get_release_info(patch)
+                self.assertEqual(expected, (info["release_id"], info["reboot_required"]))
 
     def test_patch_without_metadata_xml(self):
         self.assertRaisesRegex(ReleaseFileError, "metadata.xml not found",
@@ -173,6 +212,87 @@ class TestReleaseFile(unittest.TestCase):
     def test_patch_not_a_tar(self):
         self.assertRaisesRegex(ReleaseFileError, "Invalid patch file",
                                release_file.get_release_info, self._file("x.patch", b"not a tar"))
+
+    # Reboot required, same rule as software list (ReleaseData.reboot_required)
+
+    def _reboot_required(self, metadata_xml, **kwargs):
+        patch = self._patch(metadata_xml=metadata_xml, **kwargs)
+        return release_file.get_release_info(patch)["reboot_required"]
+
+    def test_reboot_required_of_product_patch(self):
+        no_rr, rr, not_deployable = metapackage_xml("N", "Y"), metapackage_xml("Y", "Y"), metapackage_xml("N", "N")
+        for case, metapackages, expected in (
+                ("a metapackage requires a reboot", {"infra": no_rr, "base": rr}, True),
+                ("no reboot and one deployable", {"infra": no_rr, "base": not_deployable}, False),
+                # deployable does not tell whether a reboot is required
+                ("no reboot and no metapackage deployable", {"infra": not_deployable}, False),
+                ("no metapackage with reboot_required",
+                 {"infra": b"<metapackage><deployable>Y</deployable></metapackage>"}, True),
+                ("metapackage without metadata skipped", {"infra": no_rr, "base": None}, False),
+                ("metapackage without reboot_required skipped",
+                 {"infra": no_rr, "base": b"<metapackage><deployable>N</deployable></metapackage>"}, False)):
+            for order in (None, ["metadata.tar", "software.tar"]):
+                with self.subTest(case=case, order=order):
+                    self.assertIs(expected, self._reboot_required(
+                        product_patch_xml(sorted(metapackages)), metapackages=metapackages, order=order))
+        # A metapackage not listed in the release metadata is ignored
+        self.assertIs(False, self._reboot_required(product_patch_xml(["infra"]),
+                                                   metapackages={"infra": no_rr, "other": rr}))
+
+    def test_reboot_required_of_kernel_and_legacy_patch(self):
+        legacy = b"<patch><id>starlingx-24.09.100</id><sw_version>24.09.100</sw_version>%s</patch>"
+        kernel = {"base": metapackage_xml("Y", "N")}
+        for case, kwargs, expected in (
+                # A kernel patch is a product release: its metapackages require a reboot
+                ("kernel patch",
+                 {"metadata_xml": product_patch_xml(["base"], "<item>ostree_repo</item>"),
+                  "metapackages": kernel, "extra": b"kernel"}, True),
+                ("kernel patch, extra.tar first",
+                 {"metadata_xml": product_patch_xml(["base"], "<item>ostree_repo</item>"),
+                  "metapackages": kernel, "extra": b"kernel",
+                  "order": ["extra.tar", "metadata.tar", "software.tar"]}, True),
+                # extra_content can hold any content, e.g. a script of an in-service patch
+                ("in-service patch with extra content",
+                 {"metadata_xml": product_patch_xml(["infra"], "<item>01-restart-services.py</item>"),
+                  "metapackages": {"infra": metapackage_xml("N", "Y")}, "extra": b"script"}, False),
+                ("legacy patch, reboot required", {"metadata_xml": legacy % b"<reboot_required>Y</reboot_required>"},
+                 True),
+                # As SWRelease._legacy_based_rr: only "Y" requires a reboot
+                ("legacy patch, no reboot_required tag", {"metadata_xml": legacy % b""}, False),
+                ("legacy patch, empty reboot_required", {"metadata_xml": legacy % b"<reboot_required/>"}, False),
+                ("legacy patch, lowercase reboot_required",
+                 {"metadata_xml": legacy % b"<reboot_required>y</reboot_required>"}, False),
+                ("legacy patch, in-service, with extra content",
+                 {"metadata_xml": legacy % b"<reboot_required>N</reboot_required>"
+                                           b"<extra_content><item>01-restart-services.py</item></extra_content>",
+                  "extra": b"script"}, False)):
+            with self.subTest(case=case):
+                self.assertIs(expected, self._reboot_required(**kwargs))
+
+    def test_reboot_required_errors(self):
+        product = product_patch_xml(["infra"])
+        zst_deb = make_deb("infra", None, data=b"zstd data", data_name="data.tar.zst")
+        for kwargs, message in (({"order": ["metadata.tar"]}, "software.tar not found"),
+                                ({"debs": {"meta-infra_27.03.1_all.deb": b"not a deb"}},
+                                 "metapackages of .*meta-infra_27.03.1_all.deb: not an ar archive"),
+                                ({"debs": {"meta-infra_27.03.1_all.deb": zst_deb}}, "cannot read data.tar.zst"),
+                                ({"metapackages": {"infra": b"<metapackage>"}}, "Invalid release metadata")):
+            with self.subTest(message=message):
+                self.assertRaisesRegex(ReleaseFileError, message, release_file.get_release_info,
+                                       self._patch(metadata_xml=product, **kwargs))
+
+    def test_metapackages_not_needed_are_not_checked(self):
+        # software.tar is read before the release metadata, so a metapackage
+        # .deb that cannot be read is only an error if the rule needs it
+        legacy = b"<patch><id>starlingx-24.09.100</id><reboot_required>N</reboot_required></patch>"
+        bad_deb = {"meta-infra_27.03.1_all.deb": b"not a deb"}
+        listed = {"metapackages": {"base": metapackage_xml("N", "Y")}}
+        for case, kwargs, expected in (
+                ("legacy patch, corrupt metapackage", {"metadata_xml": legacy, "debs": bad_deb}, False),
+                ("product patch, corrupt metapackage not listed",
+                 dict(listed, metadata_xml=product_patch_xml(["base"]), debs=bad_deb), False)):
+            with self.subTest(case=case):
+                self.assertIs(expected, self._reboot_required(**kwargs))
 
     # Invalid input
 
