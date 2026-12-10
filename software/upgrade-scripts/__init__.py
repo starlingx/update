@@ -66,6 +66,9 @@ OpenbaoActivate = getattr(
 SetServiceUserOptions = getattr(
     _import_module(".31-set-service-user-options", __name__),
     "SetServiceUserOptions")
+BarbicanRewrapPkek = getattr(
+    _import_module(".32-barbican-rewrap-pkek", __name__),
+    "BarbicanRewrapPkek")
 ResetConfigTarget = getattr(
     _import_module(".197-reset-config-target", __name__),
     "ResetConfigTarget")
@@ -143,7 +146,9 @@ PLUGINS = {
             EnableFluxcdControllers(),
             K8sAppUpgrade(),
         ],
-        FEATURE_POST_APPS: [],
+        FEATURE_POST_APPS: [
+            BarbicanRewrapPkek(),
+        ],
         FRAMEWORK_FINALIZE: [
             UpdateISystemData(),
         ],
