@@ -23,6 +23,7 @@
 # flags here are kept in step with it.
 
 import configparser
+import json
 import logging
 import os
 import re
@@ -73,6 +74,10 @@ ETCD_CLIENT_CERT = '/etc/etcd/etcd-client.crt'
 ETCD_CLIENT_KEY = '/etc/etcd/etcd-client.key'
 ETCD_STAGE_0_SYMLINK = '/var/lib/etcd/stage0'
 ETCD_FIXED_SERVICE = 'etcd-fixed'
+# pmon config for etcd-fixed. Puppet stages it and only places it in
+# /etc/pmon.d while etcd-fixed is meant to run; pmon reloads on change.
+ETCD_FIXED_PMON_CONF = '/etc/pmon.d/etcd-fixed.conf'
+ETCD_FIXED_PMON_STAGED = '/etc/etcd/etcd-fixed-pmond.conf'
 ETCD_FLOATING_SERVICE = 'etcd'
 
 # The floating member's name and a loopback client URL for its health probe.
@@ -105,6 +110,14 @@ ETCD_API_ENV_VAR = {'ETCDCTL_API': '3'}
 SERVICE_TIMEOUT = 60
 RESTORE_TIMEOUT = 60
 MOUNT_TIMEOUT = 60
+# Added to the fixed member's revision when the floating keyspace is
+# rebuilt on rollback, to cover writes made after it was read.
+ROLLBACK_REVISION_MARGIN = 1000000
+# Used when the fixed member's revision cannot be read.
+ROLLBACK_FALLBACK_REVISION = 2000000000
+FLOATING_ETCD_CONF = '/etc/etcd/etcd.conf'
+# etcd's own default, used when etcd.conf does not set a peer URL.
+FLOATING_DEFAULT_PEER_URL = 'http://localhost:2380'
 
 # A deadline for a polling loop, not a command timeout: the member has to
 # answer before the first health-gated activate plugin runs.
@@ -320,11 +333,16 @@ def get_member_tls_pair():
 
 
 def is_mounted(path):
-    """Whether path is a mountpoint, read from the kernel mount table."""
+    """Whether path is a mountpoint, read from the kernel mount table.
+
+    The kernel lists the resolved path, and /opt is a symlink, so path is
+    resolved before it is compared.
+    """
+    target = os.path.realpath(path)
     with open('/proc/mounts', 'r') as mounts:
         for line in mounts:
             fields = line.split()
-            if len(fields) >= 2 and fields[1] == path:
+            if len(fields) >= 2 and fields[1] == target:
                 return True
     return False
 
@@ -476,7 +494,124 @@ def disable_floating_etcd():
                         ETCD_FLOATING_SERVICE, result.stderr.strip())
 
 
-def restore_floating_etcd():
+def is_service_active(service):
+    """Whether systemd reports service as active."""
+    result = subprocess.run(["systemctl", "is-active", service],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, check=False)
+    return result.stdout.strip() == "active"
+
+
+def get_fixed_0_revision():
+    """Return fixed-0's current revision, or None if it cannot be read."""
+    command = ["etcdctl",
+               "--cert", ETCD_CLIENT_CERT,
+               "--key", ETCD_CLIENT_KEY,
+               "--cacert", ETCD_CA_CERT,
+               "--endpoints", get_fixed_0_client_url(),
+               "endpoint", "status", "-w", "json"] + etcdctl_timeouts()
+    run_env = dict(os.environ)
+    run_env.update(ETCD_API_ENV_VAR)
+    result = subprocess.run(command, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True,
+                            env=run_env, check=False)
+    if result.returncode != 0:
+        LOG.warning("Could not read the %s revision: %s",
+                    FIXED_MEMBER_NAME, result.stderr.strip())
+        return None
+    try:
+        revision = int(json.loads(result.stdout)[0]['Status']['header']
+                       ['revision'])
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        LOG.warning("Could not parse the %s revision: %s",
+                    FIXED_MEMBER_NAME, e)
+        return None
+    LOG.info("%s is at revision %d", FIXED_MEMBER_NAME, revision)
+    return revision
+
+
+def get_floating_peer_url():
+    """Return the floating member's peer URL from etcd.conf."""
+    try:
+        with open(FLOATING_ETCD_CONF, 'r') as conf:
+            for line in conf:
+                key, _, value = line.strip().partition('=')
+                if key == 'ETCD_INITIAL_ADVERTISE_PEER_URLS' and value:
+                    return value.strip('"').split(',')[0]
+    except OSError as e:
+        LOG.warning("Could not read %s: %s", FLOATING_ETCD_CONF, e)
+    return FLOATING_DEFAULT_PEER_URL
+
+
+def rebuild_floating_keyspace(fixed_revision):
+    """Rebuild the floating keyspace at a revision above fixed-0's.
+
+    The floating keyspace still has its pre-upgrade revisions, far below the
+    fixed member's. Every client watching kubernetes (kube-apiserver, calico,
+    flux, cert-manager, kubelet) holds a revision from the fixed member and
+    sees no further events once the keyspace moves back. Restoring the
+    floating member's own database with a higher revision, marked compacted,
+    makes those watches fail with 'compacted' so the clients relist.
+
+    The floating member must be stopped: its database is copied from disk
+    and its data directory is replaced. Skipped when it is already running,
+    which is the case when activate-rollback is retried after this script
+    completed: the floating member is serving again and its keyspace is
+    already above the fixed member's. Also skipped, with a warning, when
+    etcdutl is not available.
+    """
+    if is_service_active(ETCD_FLOATING_SERVICE):
+        LOG.info("%s is already running; its keyspace is not rebuilt",
+                 ETCD_FLOATING_SERVICE)
+        return
+
+    etcd_version = get_etcd_version()
+    if not use_etcdutl(etcd_version):
+        LOG.warning("etcdutl not available for etcd %s; the floating "
+                    "keyspace keeps its revisions", etcd_version)
+        return
+
+    if fixed_revision is None:
+        bump = ROLLBACK_FALLBACK_REVISION
+    else:
+        bump = fixed_revision + ROLLBACK_REVISION_MARGIN
+    peer_url = get_floating_peer_url()
+
+    temp_dir = tempfile.mkdtemp(prefix='etcd-keyspace-rollback-')
+    rebuilt_dir = FLOATING_DATA_DIR + '.rollback'
+    previous_dir = FLOATING_DATA_DIR + '.pre-rollback'
+    try:
+        snapshot_file = os.path.join(temp_dir, 'etcd-snapshot.db')
+        shutil.copy2(floating_snapshot_source(), snapshot_file)
+        for path in (rebuilt_dir, previous_dir):
+            if os.path.exists(path):
+                shutil.rmtree(path)
+
+        _execute(["etcdutl", "snapshot", "restore", snapshot_file,
+                  "--data-dir", rebuilt_dir,
+                  "--name", FLOATING_MEMBER_NAME,
+                  "--initial-cluster",
+                  "%s=%s" % (FLOATING_MEMBER_NAME, peer_url),
+                  "--initial-cluster-token", CLUSTER_TOKEN,
+                  "--initial-advertise-peer-urls", peer_url,
+                  "--mark-compacted", "--bump-revision", str(bump),
+                  "--skip-hash-check"], RESTORE_TIMEOUT)
+
+        os.rename(FLOATING_DATA_DIR, previous_dir)
+        try:
+            os.rename(rebuilt_dir, FLOATING_DATA_DIR)
+        except OSError:
+            # Put the original back: with no data directory the floating
+            # member would start as a new, empty member.
+            os.rename(previous_dir, FLOATING_DATA_DIR)
+            raise
+        LOG.info("Rebuilt %s as member %s (%s), revision bumped by %d",
+                 FLOATING_DATA_DIR, FLOATING_MEMBER_NAME, peer_url, bump)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def restore_floating_etcd(fixed_revision=None):
     """Bring the floating instance back into service on rollback.
 
     The exact inverse of disable_floating_etcd(), applied in reverse order.
@@ -500,6 +635,8 @@ def restore_floating_etcd():
     # mounted.
     ensure_floating_volume_mounted()
 
+    rebuild_floating_keyspace(fixed_revision)
+
     _execute(["systemctl", "enable", ETCD_FLOATING_SERVICE], SERVICE_TIMEOUT)
     _execute(["systemctl", "start", ETCD_FLOATING_SERVICE], SERVICE_TIMEOUT)
 
@@ -510,6 +647,10 @@ def restore_floating_etcd():
     # The floating member binds loopback (its cert SAN set covers the floating
     # address and 127.0.0.1), so loopback is the reliable probe here.
     _wait_for_healthy(FLOATING_MEMBER_NAME, FLOATING_CLIENT_URL)
+
+    previous_dir = FLOATING_DATA_DIR + '.pre-rollback'
+    if os.path.exists(previous_dir):
+        shutil.rmtree(previous_dir, ignore_errors=True)
 
 
 def ensure_fixed_env_file():
@@ -737,6 +878,42 @@ def restart_stale_control_plane_clients():
                      component, client_started, apiserver_started)
 
 
+def restart_control_plane():
+    """Restart kube-apiserver, then the control-plane clients.
+
+    Unconditional: the clients are restarted even when their containers
+    started in the same second as kube-apiserver.
+    """
+    _restart_static_pod('kube-apiserver')
+    wait_for_apiserver_ready()
+    for component in CONTROL_PLANE_CLIENTS:
+        _restart_static_pod(component)
+    wait_for_apiserver_ready()
+
+
+def register_etcd_fixed_with_pmon():
+    """Place the staged pmon config so pmon monitors etcd-fixed."""
+    if os.path.exists(ETCD_FIXED_PMON_CONF):
+        return
+    if not os.path.exists(ETCD_FIXED_PMON_STAGED):
+        LOG.warning("%s not found; %s is not monitored by pmon",
+                    ETCD_FIXED_PMON_STAGED, ETCD_FIXED_SERVICE)
+        return
+    shutil.copy2(ETCD_FIXED_PMON_STAGED, ETCD_FIXED_PMON_CONF)
+    LOG.info("Registered %s with pmon", ETCD_FIXED_SERVICE)
+
+
+def unregister_etcd_fixed_from_pmon():
+    """Remove the pmon config so pmon stops monitoring etcd-fixed.
+
+    pmon-stop only pauses monitoring; pmon restarts the process 30 minutes
+    later unless its config is gone.
+    """
+    if os.path.exists(ETCD_FIXED_PMON_CONF):
+        os.remove(ETCD_FIXED_PMON_CONF)
+        LOG.info("Unregistered %s from pmon", ETCD_FIXED_SERVICE)
+
+
 def start_etcd_fixed():
     """Enable and start the fixed member, then wait for it to answer.
 
@@ -746,6 +923,7 @@ def start_etcd_fixed():
     """
     _execute(["systemctl", "enable", "--now", ETCD_FIXED_SERVICE],
              SERVICE_TIMEOUT)
+    register_etcd_fixed_with_pmon()
     wait_for_fixed_0_healthy()
 
 
@@ -857,7 +1035,14 @@ def rollback_migration():
     # Stopped before its data directory is removed, otherwise the member keeps
     # serving a keyspace that is about to disappear and systemd restarts it
     # against a directory that no longer exists.
+    # Read only while etcd-fixed runs. On simplex the fixed member and the
+    # floating member share the cluster-host address, so once etcd-fixed is
+    # stopped (a retried activate-rollback) this would read the floating one.
+    fixed_revision = None
+    if is_service_active(ETCD_FIXED_SERVICE):
+        fixed_revision = get_fixed_0_revision()
     stop_etcd_fixed()
+    unregister_etcd_fixed_from_pmon()
     for action in ("disable",):
         result = subprocess.run(["systemctl", action, ETCD_FIXED_SERVICE],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -874,7 +1059,7 @@ def rollback_migration():
     # floating member does not come up, and it runs before the fixed keyspace
     # is removed, so a failure leaves the fixed data intact and the system
     # recoverable rather than with no etcd at all.
-    restore_floating_etcd()
+    restore_floating_etcd(fixed_revision)
 
     # Only now that the floating member is serving is it safe to drop the
     # fixed keyspace and the marker, so a later activate migrates again from a
@@ -887,12 +1072,10 @@ def rollback_migration():
         LOG.info("Removing marker %s on rollback", MIGRATION_MARKER)
         os.remove(MIGRATION_MARKER)
 
-    # Same reasoning as the migration path, and the same exposure: the
-    # activate-rollback queue continues into RollbackFluxcdControllers and
-    # K8sAppUpgrade, both of which need the API. The endpoint has just moved
-    # back to the floating member, so kube-apiserver is restarting again here.
-    wait_for_apiserver_ready()
-    restart_stale_control_plane_clients()
+    # The activate-rollback queue continues into RollbackFluxcdControllers and
+    # K8sAppUpgrade, which read the API. Restart kube-apiserver and its
+    # clients so none of them serves from the fixed keyspace.
+    restart_control_plane()
 
 
 class SimplexEtcdKeyspaceMigration(CPlugin):
