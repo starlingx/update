@@ -40,6 +40,9 @@ DEBIAN_RELEASE_BULLSEYE = "bullseye"
 DEBIAN_RELEASE_TRIXIE = "trixie"
 LAST_BULLSEYE_RELEASE = "26.03"
 FIRST_METAPACKAGE_AWARE_RELEASE = "26.03"
+# Releases up to this one lack the controller logic that builds the
+# pre-upgrade-deploy commit at upload time and takes it out of uploading
+LAST_RELEASE_WITHOUT_PUD_UPLOAD_BUILD = "26.10"
 
 
 def get_token_endpoint(config, service_type="platform"):

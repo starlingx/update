@@ -290,11 +290,15 @@ def load_import(from_release, to_release, iso_mount_dir, metapackages):
                         # Pre-upgrade-deploy metadata goes to the uploading dir
                         # (prefixed 'pre-'); the controller builds its commit on
                         # the running major's highest available release and then
-                        # promotes it to available.
+                        # promotes it to available. Older controllers can't do
+                        # that, so it goes straight to available and the commit
+                        # is built at deploy start.
+                        pud_dst_dir = (AVAILABLE_DIR if is_pud_upload_build_unsupported(from_release)
+                                       else UPLOADING_DIR)
                         for src_md in pre_upgrade_deploy_to_release_dir.rglob("*/metadata.xml"):
                             mp_name = src_md.parent.name
                             mp_id = f"{mp_name}_{to_release}"
-                            dst_md = UPLOADING_DIR / f"pre-{mp_id}-metadata.xml"
+                            dst_md = pud_dst_dir / f"pre-{mp_id}-metadata.xml"
                             upgrade_utils.remove_xml_tag(src_md, "contents")  # remove placeholders
                             upgrade_utils.copy_xml_file(src_md, dst_md,
                                                         {"deployable": "N", "pre_upgrade_deploy": "Y"})
@@ -375,6 +379,18 @@ def should_upload_metapackages(from_release, metapackages=False):
         return True
     return (version.parse(from_release) >=
             version.parse(upgrade_utils.FIRST_METAPACKAGE_AWARE_RELEASE) or metapackages)
+
+
+def is_pud_upload_build_unsupported(from_release):
+    """Whether the from-release controller can't build the PUD commit on upload
+    :param from_release: from release version, or None/'None' when uploading an N-1 load
+    """
+    if from_release in [None, 'None']:
+        return False
+    # Compare the major release so patch levels (e.g. 26.10.100) of the
+    # last unsupported release are covered as well
+    return (version.parse(upgrade_utils.get_major_release_version(from_release)) <=
+            version.parse(upgrade_utils.LAST_RELEASE_WITHOUT_PUD_UPLOAD_BUILD))
 
 
 def main():
