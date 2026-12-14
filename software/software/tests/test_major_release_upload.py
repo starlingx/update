@@ -111,3 +111,19 @@ class TestPrintMetapackageOutput(unittest.TestCase):
             "Uploading pud-1.10 pre-upgrade-deploy metapackage release",
         ], logged)
         self._assert_no_per_metapackage_line(lines)
+
+
+class TestIsPudUploadBuildUnsupported(unittest.TestCase):
+    def test_older_releases_unsupported(self):
+        for rel in ["26.03", "26.03.1", "26.10", "26.10.100"]:
+            self.assertTrue(
+                major_release_upload.is_pud_upload_build_unsupported(rel), rel)
+
+    def test_newer_releases_supported(self):
+        for rel in ["27.03", "27.03.0", "27.03.100"]:
+            self.assertFalse(
+                major_release_upload.is_pud_upload_build_unsupported(rel), rel)
+
+    def test_none_is_supported(self):
+        self.assertFalse(major_release_upload.is_pud_upload_build_unsupported(None))
+        self.assertFalse(major_release_upload.is_pud_upload_build_unsupported('None'))
