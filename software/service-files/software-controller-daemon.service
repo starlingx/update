@@ -19,7 +19,7 @@ Restart=no
 #   (eg, sysinv-app, system CLI, ansible-playbooks, etc)
 # - set 1/8th default share
 # - set lower IO priority (effective only with 'bfq' scheduler)
-CPUShares=128
+CPUWeight=12
 Nice=19
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
