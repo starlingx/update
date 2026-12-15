@@ -535,6 +535,108 @@ class RemoveDpllMgrRollbackHook(BaseHook):
                 LOG.warning("Failed to sync %s: %s" % (path, e))
 
 
+class RemoveBarbicanKekRollbackHook(BaseHook):
+    """
+    Remove the SimpleCrypto KEK lines from barbican.conf when rolling back
+    to a release whose puppet does not manage them.
+
+    From 27.03 sysinv generates a per-system key and puppet writes it into
+    [simple_crypto_plugin], ahead of barbican's placeholder:
+
+        kek = <per-system key>
+        kek = <placeholder>
+
+    /etc/barbican/barbican.conf is changed locally, so the ostree /etc
+    merge carries those lines into the to-release deployment. A release
+    without the per-system key has it neither in its keyring nor in its
+    hieradata, and its puppet never rewrites the option, so barbican there
+    would keep wrapping new project KEKs with a key that exists only in
+    this file. The next upgrade generates a new key and writes it in place
+    of this one, and every project KEK wrapped with it becomes unreadable.
+
+    The to-release keeps the barbican database it had before the upgrade,
+    whose project KEKs are all wrapped with the placeholder, so removing
+    the lines restores the configuration that database was written with.
+
+    The file is changed in the to-release ostree deployment (/ostree/1), so
+    barbican starts with it after the reboot. The hook does nothing when the
+    to-release puppet manages the option itself (it writes the key from its
+    own hieradata on unlock), so it needs no release check.
+    """
+
+    BARBICAN_CONF = "/etc/barbican/barbican.conf"
+    BARBICAN_MANIFEST = \
+        "/usr/share/puppet/modules/openstack/manifests/barbican.pp"
+    KEK_OPTION = "simple_crypto_plugin/kek"
+    KEK_SECTION = "simple_crypto_plugin"
+
+    @staticmethod
+    def strip_kek_lines(lines, section):
+        """Return (lines without 'kek = ...' in [section], count removed)."""
+        out = []
+        removed = 0
+        current = None
+        for line in lines:
+            stripped = line.strip()
+            match = re.match(r'^\[(.+)\]$', stripped)
+            if match:
+                current = match.group(1).strip()
+            elif current == section and not stripped.startswith(('#', ';')):
+                key, sep, _ = stripped.partition('=')
+                if sep and key.strip() == 'kek':
+                    removed += 1
+                    continue
+            out.append(line)
+        return out, removed
+
+    def run(self):
+        if self.get_platform_conf("nodetype") != self.CONTROLLER:
+            LOG.info("RemoveBarbicanKekRollbackHook: not a controller, "
+                     "skipping")
+            return
+
+        manifest = self.get_new_deploy_path(self.BARBICAN_MANIFEST)
+        try:
+            with open(manifest, 'r') as f:
+                if self.KEK_OPTION in f.read():
+                    LOG.info("%s manages %s; leaving barbican.conf to puppet"
+                             % (manifest, self.KEK_OPTION))
+                    return
+        except FileNotFoundError:
+            LOG.info("%s not found; not changing barbican.conf" % manifest)
+            return
+
+        conf = self.get_new_deploy_path(self.BARBICAN_CONF)
+        if not os.path.exists(conf):
+            LOG.info("%s not found; nothing to remove" % conf)
+            return
+
+        with open(conf, 'r') as f:
+            lines = f.readlines()
+        new_lines, removed = self.strip_kek_lines(lines, self.KEK_SECTION)
+        if not removed:
+            LOG.info("No kek line in [%s] of %s"
+                     % (self.KEK_SECTION, conf))
+            return
+
+        st = os.stat(conf)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(conf),
+                                   prefix=".barbican.conf.")
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.writelines(new_lines)
+            os.chmod(tmp, st.st_mode & 0o7777)
+            os.chown(tmp, st.st_uid, st.st_gid)
+            os.rename(tmp, conf)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        LOG.info("Removed %d kek line(s) from [%s] of %s; the to-release "
+                 "puppet does not manage %s"
+                 % (removed, self.KEK_SECTION, conf, self.KEK_OPTION))
+
+
 class UpdateSysinvHostSwVersionRollbackHook(BaseHook):
     """
     Set the controller's sysinv sw_version to the rollback target release.
@@ -2128,6 +2230,7 @@ class HookManager(object):
             SSSDCacheCleanupRollBackHook,
             RestorePlatformConfPermissionHook,
             RemoveDpllMgrRollbackHook,
+            RemoveBarbicanKekRollbackHook,
             # keep last before UsmInitHook so that a failure here
             # fails deploy host after all other rollback steps ran
             # TODO(jli14) Remove this when from-release is 26.10 or later
