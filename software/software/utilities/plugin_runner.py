@@ -131,6 +131,12 @@ class APlugin(ABC):
         # signature unchanged. Plugins that need to branch can read
         # self.context (or the self.snapshot_restored convenience accessor).
         self._context = context or {}
+
+        # Skip plugins that don't match the called action.
+        if not self.should_run(action, self._context):
+            LOG.info(f"{self.name} skipped for action '{action}'")
+            return None
+
         try:
             self._run(from_release, to_release, action, port)
             return self._completed_state
