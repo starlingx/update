@@ -690,6 +690,19 @@ def checkout_latest_ostree_commit(patch_sw_version):
         os.close(fd)
 
 
+def get_commit_file(repo_path, commit_id, file_path):
+    """Return the content of file_path in an ostree commit, None if missing"""
+    cmd = ["ostree", "cat", "--repo=%s" % repo_path, commit_id, file_path]
+    try:
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError as e:
+        if "No such file or directory" in (e.stderr or ""):
+            LOG.warning("%s not found in commit %s", file_path, commit_id)
+            return None
+        LOG.info("OSTree cat error: return code: %s, Output: %s", e.returncode, e.stderr)
+        raise OSTreeCommandFail("Failed to read %s from commit %s." % (file_path, commit_id))
+
+
 def get_commit_k8s_versions(repo_path, commit_id):
     """
     List the kubernetes versions shipped in an ostree commit.

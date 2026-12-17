@@ -447,6 +447,14 @@ class ReleaseData(object):
             self._parse_metadata_array_tag(file, constants.K8S_RELEASES_TAG,
                                            constants.K8S_RELEASE_TAG, target_dict)
 
+    def _parse_upgrade_required_patch(self, file, target_dict):
+        """Parse the upgrade required patch tag, left unset when absent
+        so a missing tag can be told apart from an empty one and backfilled once
+        """
+        element = file.find(constants.UPGRADE_REQUIRED_PATCH_TAG)
+        if element is not None:
+            target_dict[constants.UPGRADE_REQUIRED_PATCH_TAG] = parse_upgrade_entries(element)
+
     def _parse_metadata_array_tag(self, file, tag, tag_id, target_dict):
         """
         Parse a specific array tag from a XML file to a dictionary
@@ -635,6 +643,8 @@ class ReleaseData(object):
             original_commit = xml_file.findtext(constants.ORIGINAL_COMMIT_TAG)
             if original_commit:
                 self.metadata[release_id][constants.ORIGINAL_COMMIT_TAG] = original_commit
+            # Parse upgrade required patch if present (set during upload)
+            self._parse_upgrade_required_patch(xml_file, self.metadata[release_id])
             # Parse k8s releases if present (set during upload)
             self._parse_k8s_releases(xml_file, self.metadata[release_id])
         else:
@@ -718,6 +728,9 @@ class ReleaseData(object):
                 self.contents[release_id] = {}
                 contents_dict = self.contents[release_id]
                 metadata_dict = self.metadata[release_id]
+                # TODO(lbonatti): remove when stx12 (26.03) is no longer a
+                # supported release.
+                self._parse_upgrade_required_patch(xml_file, metadata_dict)
                 # TODO(lbonatti): remove when stx12 (26.03) is no longer a
                 # supported release.
                 self._parse_k8s_releases(xml_file, metadata_dict)
@@ -2495,4 +2508,122 @@ def set_k8s_releases_for_sw_release(release_collection, sw_release):
                                 release_id)
     except Exception:
         LOG.exception("Failed to persist k8s releases for %s", sw_release)
+        return False
+
+
+def parse_upgrade_entries(element):
+    """Map the <upgrade> entries of element to {version: required_patch}"""
+    required = {}
+    for upgrade in element.findall("upgrade"):
+        from_version = upgrade.findtext("version")
+        required_patch = upgrade.findtext("required_patch")
+        # Keep the from release even when it requires no patch (empty value)
+        if from_version:
+            required[from_version] = required_patch or ""
+    return required
+
+
+def set_upgrade_required_patch(release_collection, release_id, sw_ver, commit_id):
+    """Persist in the release metadata XML the patch required on each previous
+    major release to upgrade to this release, read from the release ostree commit.
+
+    :param release_collection: The SWReleaseCollection used to look up the release
+    :param release_id: The product release ID (also the branch name)
+    :param sw_ver: Major release version (MM.mm) owning the feed repo
+    :param commit_id: The release commit checksum or ref to inspect
+    :returns: True if the metadata was written, False otherwise
+    """
+    try:
+        release = release_collection.get_release_by_id(release_id)
+        if release is None:
+            LOG.warning("Cannot set upgrade_required_patch: release %s not found", release_id)
+            return False
+
+        metadata_file = find_product_metadata_file(release)
+        if metadata_file is None:
+            LOG.warning("Cannot set upgrade_required_patch: metadata file not found for %s",
+                        release_id)
+            return False
+
+        # Only Major and Patched Major releases define an upgrade path
+        required_patch = {}
+        if utils.parse_release_version(release.sw_release).micro == 0 or release.prepatched_iso:
+            repo_path = utils.get_feed_repo_path(sw_ver)
+            content = ostree_utils.get_commit_file(repo_path, commit_id,
+                                                   constants.UPGRADE_METADATA_OSTREE_PATH)
+            upgrades = ElementTree.fromstring(content.encode()).find(
+                "supported_upgrades") if content else None
+            if upgrades is not None:
+                required_patch = parse_upgrade_entries(upgrades)
+
+        tree = ElementTree.parse(metadata_file)
+        root = tree.getroot()
+        # Replace any previous value so a branch rebuild stays idempotent
+        for element in root.findall(constants.UPGRADE_REQUIRED_PATCH_TAG):
+            root.remove(element)
+        # Written even if empty, so the release is not backfilled again
+        required_element = ElementTree.SubElement(root, constants.UPGRADE_REQUIRED_PATCH_TAG)
+        for from_version, patch in sorted(required_patch.items()):
+            upgrade = ElementTree.SubElement(required_element, "upgrade")
+            ElementTree.SubElement(upgrade, "version").text = from_version
+            ElementTree.SubElement(upgrade, "required_patch").text = patch
+        ElementTree.indent(tree, space="  ")
+        atomic_write_xml(tree, metadata_file)
+        LOG.info("Upgrade required patch %s persisted in metadata for release %s",
+                 required_patch, release_id)
+        return True
+    except OSTreeCommandFail as e:
+        # e.g. a legacy GA release has no ref of its own in the feed
+        LOG.warning("Cannot read upgrade metadata of %s from the feed: %s", release_id, e)
+        return False
+    except Exception:
+        LOG.exception("Failed to persist upgrade required patch for %s", release_id)
+        return False
+
+
+def backfill_upgrade_required_patch(release_collection):
+    """Record the upgrade required patch of product releases that do not have it yet.
+
+    :param release_collection: The SWReleaseCollection to inspect
+    :returns: True if the metadata of at least one release was updated
+    """
+    # TODO(lbonatti): drop the legacy release check when stx12 (26.03) is no
+    # longer a supported 'from' release for upgrades.
+    pending = [rel for rel in release_collection.iterate_releases()
+               if (rel.is_product_release or rel.is_legacy_release)
+               and not rel.has_upgrade_required_patch]
+
+    updated = False
+    for release in pending:
+        try:
+            # The release ref (same name as the release id) is used instead of
+            # original_commit_id: its fallback walks the whole commit history,
+            # which fails on a feed repo that was pulled with limited depth
+            if set_upgrade_required_patch(release_collection, release.id,
+                                          utils.get_major_release_version(release.sw_release),
+                                          release.id):
+                updated = True
+        except Exception as e:
+            # e.g. a legacy GA release has no ref of its own in the feed
+            LOG.warning("Cannot backfill upgrade required patch for %s: %s", release.id, e)
+    return updated
+
+
+def set_upgrade_required_patch_for_sw_release(release_collection, sw_release):
+    """Persist the upgrade required patch of a product release identified by its version.
+
+    :param release_collection: The SWReleaseCollection used to look up the release
+    :param sw_release: 3-part release version (MM.mm.pp)
+    :returns: True if the metadata was written, False otherwise
+    """
+    try:
+        release_id = release_collection.get_release_id_by_sw_release(sw_release)
+        if release_id is None:
+            LOG.warning("Cannot set upgrade_required_patch: no release found for %s", sw_release)
+            return False
+        return set_upgrade_required_patch(release_collection, release_id,
+                                          utils.get_major_release_version(sw_release),
+                                          release_id)
+    except Exception:
+        LOG.exception("Failed to persist upgrade required patch for %s", sw_release)
         return False

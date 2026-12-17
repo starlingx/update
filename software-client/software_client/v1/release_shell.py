@@ -76,6 +76,11 @@ def do_show(cc, args):
             del data['metapackages']
         if not args.pre_upgrade_deploy and 'pre_upgrade_deploy' in data:
             del data['pre_upgrade_deploy']
+        # show one "<from release>: <patch>" per line, blank when empty
+        required_patch = data.get('upgrade_required_patch')
+        if isinstance(required_patch, dict):
+            data['upgrade_required_patch'] = [
+                "%s: %s" % (rel, patch) for rel, patch in sorted(required_patch.items())]
         utils.display_detail_result(data)
     else:
         utils.display_info(resp)

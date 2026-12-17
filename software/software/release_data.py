@@ -309,6 +309,16 @@ class SWRelease(object):
         return self._get_by_key('k8s_releases') is not None
 
     @property
+    def upgrade_required_patch(self):
+        """Patch release required on each previous major release to upgrade to this one."""
+        return dict(self._get_by_key('upgrade_required_patch') or {})
+
+    @property
+    def has_upgrade_required_patch(self):
+        """True if already recorded in the metadata (even if empty)"""
+        return self._get_by_key('upgrade_required_patch') is not None
+
+    @property
     def requires_release_ids(self):
         return self._get_by_key('requires') or []
 
@@ -570,6 +580,7 @@ class SWRelease(object):
                 "prepatched_iso": self.prepatched_iso,
                 "preinstalled_patches": self.preinstalled_patches[:],
                 "requires": self.requires_release_ids[:],
+                "upgrade_required_patch": self.upgrade_required_patch,
                 "k8s_releases": self.k8s_releases[:],
                 "activation_scripts": self.activation_scripts[:],
                 "deployable": self.deployable,
