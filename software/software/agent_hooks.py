@@ -718,6 +718,15 @@ class UpdateKernelParametersHook(BaseHook):
     BOOT_ENV = "/boot/efi/EFI/BOOT/boot.env"
     KERNEL_PARAMS_BACKUP = os.path.join(BaseHook.BACKUP_DIR, "kernel_params")
 
+    # Emitted by platform::compute::grub::params in stx-puppet on low latency
+    # hosts ($determinism). Keep in sync with compute.pp.
+    LOWLATENCY_DETERMINISM_PARAMS = [
+        "tsc=reliable",
+        "pcie_aspm=off",
+        "nosoftlockup",
+        "rcu_nocb_poll",
+    ]
+
     def read_kernel_parameters(self) -> str:
         kernel_params = ''
 
@@ -883,6 +892,49 @@ class UpdateKernelParametersHook(BaseHook):
         except Exception as e:
             LOG.exception(f"Failed to add {amd_pstate_param}: {e}")
 
+    def add_lowlatency_params_if_not_set(self, kernel_params: str) -> None:
+        """Add the low latency kernel parameters the to-release grub audit
+        expects.
+
+        platform::compute::grub::audit runs at the end of the first boot
+        into the to-release and compares the boot arguments puppet would
+        emit against /proc/cmdline. Any parameter puppet emits that the
+        from-release did not is reported as a boot argument mismatch, and
+        the audit reboots the host through platform::compute::grub::recovery.
+        Adding them here, before the deploy-host reboot, lets the first boot
+        come up with the full set and avoids that extra reboot.
+
+        puppet emits these parameters only on low latency hosts, so every
+        other host is left untouched. A rollback restores the from-release
+        kernel_params from the backup taken in run(), which removes these
+        parameters again.
+        """
+        if 'lowlatency' not in self.get_platform_conf("subfunction"):
+            LOG.info("Do nothing. Not a low latency host.")
+            return
+
+        current = kernel_params.split()
+        missing = [param for param in self.LOWLATENCY_DETERMINISM_PARAMS
+                   if param not in current]
+        if not missing:
+            LOG.info("Do nothing. Low latency kernel parameters are already "
+                     "set.")
+            return
+
+        params = " ".join(missing)
+        try:
+            LOG.info(f"Adding kernel parameters '{params}'")
+            cmd = ("python /usr/local/bin/puppet-update-grub-env.py "
+                   f"--add-kernelparams '{params}'")
+            subprocess.run(cmd, shell=True, check=True, capture_output=True)
+            LOG.info(f"Successfully added kernel parameters '{params}'")
+        except subprocess.CalledProcessError as e:
+            msg = ("Failed to run puppet-update-grub-env.py: rc=%s, output=%s"
+                   % (e.returncode, e.stderr.decode("utf-8")))
+            LOG.exception(msg)
+        except Exception as e:
+            LOG.exception(f"Failed to add kernel parameters '{params}': {e}")
+
     def read_intel_idle(self, kernel_params: str) -> str:
         intel_idle = ''
         for param in kernel_params.split():
@@ -967,6 +1019,8 @@ class UpdateKernelParametersHook(BaseHook):
             # onwards already have it, so only 26.03 needs it added.
             if self._from_release == '26.03':
                 self.add_amd_pstate_if_not_set(kernel_params)
+
+            self.add_lowlatency_params_if_not_set(kernel_params)
         elif self._action == HookManager.MAJOR_RELEASE_ROLLBACK:
             self.restore_kernel_params()
 
